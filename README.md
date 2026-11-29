@@ -39,8 +39,8 @@ mirrors, either through the laptop over USB or over its own WiFi link.
 systemd. The rootfs ships it and this kernel is too old to run it. Details
 further down, because the reason decides what you can build on top.
 
-Bluetooth, modem, audio, display, camera, sensors. `poweroff` does nothing
-since busybox is PID 1.
+Bluetooth, modem, audio, camera, sensors, and touch input. `poweroff` does
+nothing since busybox is PID 1.
 
 Treat it as a lab appliance: a small always-on machine at the end of a cable.
 
