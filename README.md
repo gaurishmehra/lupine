@@ -4,8 +4,8 @@ A Realme Narzo 20 (RMX2193, MediaTek MT6768) running Linux as a headless box.
 It answers `ssh root@172.16.42.1` over the USB cable. No display, no touchscreen,
 no WiFi. The same cable carries the network and the charger.
 
-I had the phone in a drawer and an evening free. It now boots its own kernel,
-mounts a postmarketOS rootfs, and runs sshd. The phone part is gone.
+I had the phone in a drawer. It now boots its own kernel, mounts a
+postmarketOS rootfs, and runs sshd over the cable. Last verified 2026-11-29.
 
 ```
 root on lupine ~ ❯ uname -a
@@ -33,14 +33,13 @@ mirrors through the laptop's WiFi, because the phone has no network of its own.
 
 ## What does not work
 
-systemd. The rootfs ships it and it cannot run here. That is a hard wall, not a
-config mistake, and I explain it below.
+systemd. The rootfs ships it and this kernel is too old to run it. Details
+further down, because the reason decides what you can build on top.
 
 WiFi, Bluetooth, modem, audio, display, camera, sensors. `poweroff` does
 nothing since busybox is PID 1.
 
-Treat it as a lab appliance. It is not a laptop replacement and it is not a
-phone anymore.
+Treat it as a lab appliance: a small always-on machine at the end of a cable.
 
 ## The bug that ate the night
 
@@ -151,8 +150,8 @@ systemd[1]: Failed to determine whether /dev is a mount point: No error informat
 systemd[1]: Freezing execution.
 ```
 
-Pre-mounting proc, sys and dev into the new root changed nothing. The message
-sounds like a mount problem and is actually the syscall baseline.
+Pre-mounting proc, sys and dev into the new root changed nothing. The error
+names a mount point; the failure comes from the kernel version.
 
 So there is no init system. The initramfs mounts the rootfs at `/sysroot`,
 starts the rootfs' own `sshd.pam`, and keeps busybox alive as PID 1:
@@ -199,7 +198,7 @@ carry proc/sys/dev into the new root.
 
 There is no installer. The steps are:
 
-1. Extract the vendor config from the stock boot image with
+1. Extract the vendor config from the stock boot image with the kernel's own
    `scripts/extract-ikconfig`, set `CONFIG_DEVTMPFS=y` and a `LOCALVERSION`,
    disable the VCU/VCODEC/TEE/secure-memory options, apply `patches/`, build:
 
@@ -222,6 +221,15 @@ There is no installer. The steps are:
    ```
 
 4. Flash `boot` with mtkclient in BROM mode and power on.
+
+The four patches:
+
+| file | what it does |
+|---|---|
+| `0001-drcc-stop-log-flood.patch` | one early return, removes the ATF log storm |
+| `0002-probe-timing-prints.patch` | prints probe duration, but only past 200 ms or on failure |
+| `0003-init-milestone-prints.patch` | markers around `async_synchronize_full` and `free_initmem` |
+| `0004-openssl4-engine-stubs.patch` | lets the 4.14 host tools link against OpenSSL 4 |
 
 `scripts/` also has the pieces that live on the host and the device:
 `hostup.sh` (address and NAT after a laptop reboot), `swapup` (zram plus
