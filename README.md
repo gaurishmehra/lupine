@@ -29,6 +29,7 @@ Swap:          8192           0        8192
 | Userland | postmarketOS edge, musl, Alpine base |
 | Access | ssh over RNDIS and WiFi, root, key auth |
 | WiFi | MT6768 connsys, 2.4 and 5 GHz, WPA2-PSK and WPA3-SAE |
+| Display | 720x1600 panel via vendor `mtkfb`, Pillow status panel, no DRM |
 
 It runs gcc 15, python 3.14, git, fish. Packages come from the Alpine and pmOS
 mirrors, either through the laptop over USB or over its own WiFi link.
@@ -42,6 +43,17 @@ Bluetooth, modem, audio, display, camera, sensors. `poweroff` does nothing
 since busybox is PID 1.
 
 Treat it as a lab appliance: a small always-on machine at the end of a cable.
+
+## Display
+
+The panel works with no porting at all: the vendor `mtkfb` driver is already
+compiled in and comes up at 720x1600. The only quirk is that mtkfb does not scan
+out new pixels until you issue `FBIOPAN_DISPLAY`, so every frame is "write
+buffer, pan". A Pillow script draws the status panel (battery, WiFi, load, IST
+clock) straight to `/dev/fb0`.
+
+No DRM and no fbcon (`CONFIG_VT` is off), so there is no Wayland and no text
+console. Details and a minimal pan test in [`docs/display.md`](docs/display.md).
 
 ## WiFi
 
