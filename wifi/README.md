@@ -187,3 +187,25 @@ Zero RX interrupts. The host writes, the chip is silent.
 failed attempt bricks the driver until reboot. Clearing the bit before every
 early return in that function would allow multiple attempts per boot, which
 matters when trying the three transport modes.
+
+## Update: pinmux applied, still silent
+
+Changes landed in the kernel:
+
+- `wmt_ctrl_ul_cmd()` now clears `WMT_STAT_CMD` on timeout, so one failed
+  attempt no longer disables the driver until reboot.
+- `consys_set_if_pinmux()` is now called from `consys_hw_power_ctrl()` on
+  power-on and power-off. It had no callers anywhere in the tree.
+- `wmt-init` takes the transport mode as an argument:
+  `wmt-init <chip> <fm> <mode>`, with `0x01` UART, `0x03` BTIF, `0x04` SDIO.
+
+Result with BTIF (`0x03`): unchanged. The command goes out, no reply arrives in
+6 s, ROM patch download fails, power-on aborts. BTIF RX DMA IRQ stays at zero
+and after the failed cycle the IRQ entries are gone entirely.
+
+One mode per boot: `wmt_dev` latches a static `hif_info` flag on the first
+`SET_STP_MODE`, so switching modes requires a reboot.
+
+Next cheap experiment if anyone picks this up: try `0x01` and `0x04`. The odds
+are low for a SOC part (BTIF is the expected transport), but it costs one reboot
+each and rules the transport out.
