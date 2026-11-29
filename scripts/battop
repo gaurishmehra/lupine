@@ -1,69 +1,98 @@
 #!/bin/sh
-# battop-like battery monitor for lupine (RMX2193) — sysfs only, no deps.
-# usage: battop         live view (Ctrl-C to quit)
-#        battop once    print a single frame
+# battop for lupine (RMX2193).
 #
-# units as reported by this vendor driver:
-#   voltage_now = mV, current_now = mA, temp = 0.1 °C, charge_* = mAh
+# The MTK gauge driver needs NVRAM + Android properties and reports garbage
+# here (capacity 1%, batt_rm -1). Voltage from the PMIC ADC is real, so the
+# percentage comes from an OCV curve instead, with IR compensation while
+# charging. Same approach the Redmi 9 mainline port uses.
+#
+# usage: battop        live view
+#        battop once   one frame
 
 B=/sys/class/power_supply/battery
-CH=/sys/class/power_supply/charger
-US=/sys/class/power_supply/usb
+IIO=$(ls -d /sys/bus/iio/devices/iio:device*/ 2>/dev/null | while read d; do
+	[ -e "$d/in_voltage0_BATADC_input" ] && echo "$d" && break
+done)
+PACK_MWH=22800          # 6000 mAh * 3.8 V
+PACK_MAH=6000
+R_MOHM=50               # rough pack resistance, for IR compensation
 
 rd() { cat "$1" 2>/dev/null; }
 c()  { printf '\033[%sm' "$1"; }
 cr() { printf '\033[0m'; }
 
+ocv_percent() {
+	awk -v v="$1" 'BEGIN{
+		n = split("4.40 4.32 4.24 4.16 4.08 4.00 3.93 3.86 3.79 3.73 3.68 3.62 3.55 3.45 3.30", V, " ");
+		m = split("100 94 87 79 71 62 54 45 36 27 19 11 6 3 0", P, " ");
+		if (v >= V[1]) { print 100; exit }
+		for (i = 2; i <= n; i++) {
+			if (v >= V[i]) {
+				p = P[i-1] + (P[i] - P[i-1]) * (v - V[i]) / (V[i-1] - V[i]);
+				printf "%.0f", p; exit
+			}
+		}
+		print 0
+	}'
+}
+
 frame() {
-	cap=$(rd "$B/capacity"); st=$(rd "$B/status")
-	v=$(rd "$B/voltage_now"); i=$(rd "$B/current_now")
-	t=$(rd "$B/temp"); h=$(rd "$B/health")
-	cf=$(rd "$B/charge_full"); cn=$(rd "$B/charge_now")
-	chg=$(rd "$CH/online"); usb=$(rd "$US/online")
+	[ -n "$IIO" ] || { echo "no PMIC BATADC found"; return 1; }
 
-	[ -n "$cap" ] || { echo "no battery node at $B"; return 1; }
+	mv=$(rd "$IIO/in_voltage0_BATADC_input")
+	cur=$(rd "$B/current_now")          # mA, negative while charging
+	st=$(rd "$B/status")
+	t=$(rd "$B/temp")                   # 0.1 C
+	gauge=$(rd "$B/capacity")           # known broken, shown for contrast
 
-	n=$((cap / 4)); fill=""; empty=""; k=0
+	[ -n "$mv" ] || { echo "no BATADC value"; return 1; }
+	[ -n "$cur" ] || cur=0
+
+	# terminal voltage -> open circuit voltage
+	ocv=$(awk -v mv="$mv" -v i="$cur" -v r="$R_MOHM" \
+		'BEGIN{printf "%.3f", (mv + i * r / 1000.0) / 1000.0}')
+	pct=$(ocv_percent "$ocv")
+	ma=$(awk -v i="$cur" 'BEGIN{printf "%d", (i<0?-i:i)}')
+	watts=$(awk -v mv="$mv" -v i="$cur" 'BEGIN{a=(i<0?-i:i);printf "%.2f",(mv/1000.0)*(a/1000.0)}')
+	deg=$(awk -v t="$t" 'BEGIN{printf "%.1f", t/10}')
+
+	case "$st" in
+		Charging)    col=1\;32; dir="(in)" ;;
+		Discharging) col=1\;33; dir="(out)" ;;
+		*)           col=1\;36; dir="" ;;
+	esac
+
+	if [ "$st" = "Charging" ]; then
+		eta=$(awk -v p="$pct" -v m="$ma" -v c="$PACK_MAH" 'BEGIN{
+			if (m < 50) { print "--"; exit }
+			h = (c - c*p/100) / m; if (h >= 1) printf "%.1f h", h; else printf "%d min", h*60 }')
+		lbl="Full in"
+	else
+		eta=$(awk -v p="$pct" -v m="$ma" -v c="$PACK_MAH" 'BEGIN{
+			if (m < 20) { print "--"; exit }
+			h = (c*p/100) / m; if (h >= 1) printf "%.1f h", h; else printf "%d min", h*60 }')
+		lbl="Left"
+	fi
+
+	n=$((pct / 4)); fill=""; empty=""; k=0
 	while [ $k -lt 25 ]; do
 		if [ $k -lt $n ]; then fill="$fill█"; else empty="$empty░"; fi
 		k=$((k + 1))
 	done
 
-	volts=$(awk -v v="$v" 'BEGIN{printf "%.3f", v/1000}')
-	ma=$(awk -v i="$i" 'BEGIN{printf "%d", (i<0?-i:i)}')
-	watts=$(awk -v v="$v" -v i="$i" 'BEGIN{a=(i<0?-i:i); printf "%.2f", (v/1000)*(a/1000)}')
-	deg=$(awk -v t="$t" 'BEGIN{printf "%.1f", t/10}')
-	eta=$(awk -v st="$st" -v cf="$cf" -v cn="$cn" -v i="$i" 'BEGIN{
-		d = (st=="Charging") ? cf-cn : cn;
-		a = (i<0 ? -i : i);
-		if (a < 50) { print "--"; exit }
-		hrs = d/a * 60 / 60;
-		if (hrs >= 1) printf "%.1f h", hrs; else printf "%d min", hrs*60
-	}')
-
-	case "$st" in
-		Charging)    col=1\;32 ;;
-		Discharging) col=1\;33 ;;
-		*)           col=1\;36 ;;
-	esac
-	if [ "$st" = "Charging" ]; then dir="(in)";  lbl="Full in"
-	else                            dir="(out)"; lbl="Left"; fi
-
 	printf '\n'
-	printf '  '; c 1; printf 'lupine'; cr; c 2; printf ' · RMX2193 · MT6768'; cr; printf '\n\n'
-
-	printf '  '; c 1; printf '%3s%%' "$cap"; cr; printf '  '
+	printf '  '; c 1; printf 'lupine'; cr; c 2; printf ' · battery (PMIC ADC + OCV)'; cr; printf '\n\n'
+	printf '  '; c 1; printf '%3s%%' "$pct"; cr; printf '  '
 	c "$col"; printf '%s%s' "$fill" "$empty"; cr; printf '\n  '
 	c "$col"; printf '%s' "$st"; cr; printf '\n\n'
 
-	printf '  %-10s ' 'Voltage'; c 1; printf '%s V' "$volts"; cr; printf '\n'
+	printf '  %-10s ' 'Voltage'; c 1; printf '%s mV' "$mv"; cr; printf '\n'
+	printf '  %-10s ' 'OCV';     c 1; printf '%s V' "$ocv"; cr; printf '\n'
 	printf '  %-10s ' 'Current'; c 1; printf '%s mA' "$ma"; cr; printf ' %s\n' "$dir"
 	printf '  %-10s ' 'Power';   c 1; printf '%s W' "$watts"; cr; printf '\n'
 	printf '  %-10s ' 'Temp';    c 1; printf '%s °C' "$deg"; cr; printf '\n'
-	printf '  %-10s ' 'Health';  c 1; printf '%s' "${h:-?}"; cr; printf '\n'
-	printf '  %-10s ' 'Charge';  c 1; printf '%s / %s mAh' "${cn:-?}" "${cf:-?}"; cr; printf '\n'
 	printf '  %-10s ' "$lbl";    c 1; printf '%s' "$eta"; cr; printf '\n'
-	printf '  %-10s charger=%s usb=%s\n' 'Input' "${chg:-?}" "${usb:-?}"
+	printf '  %-10s %s\n' 'Gauge' "${gauge}% (driver broken, ignore)"
 	printf '\n'
 }
 
