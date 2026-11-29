@@ -47,7 +47,7 @@ frame() {
 		_mvs="$_mvs $(rd "$IIO/in_voltage0_BATADC_input")"
 		_curs="$_curs $(rd "$B/current_now")"
 		_k=$((_k + 1))
-		[ $_k -lt 5 ] && sleep 0.2
+		[ $_k -lt 5 ] && sleep 0.05
 	done
 	mv=$(echo $_mvs | awk '{s=0;n=0;for(i=1;i<=NF;i++){s+=$i;n++};printf "%.0f", s/n}')
 	cur=$(echo $_curs | awk '{s=0;n=0;for(i=1;i<=NF;i++){s+=$i;n++};printf "%.0f", s/n}')
@@ -126,10 +126,11 @@ if [ "$1" = once ]; then
 	exit 0
 fi
 
-trap 'printf "\033[?25h"; exit 0' INT TERM
-printf '\033[?25l'
+trap 'printf "\033[?1049l\033[?25h"; exit 0' INT TERM
+printf '\033[?1049h\033[?25l'
 while :; do
-	printf '\033[H\033[2J'
+	printf '\033[H'
 	frame
-	sleep 1
+	printf '\033[J'
+	sleep 2
 done
