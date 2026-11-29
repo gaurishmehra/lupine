@@ -347,3 +347,16 @@ and survives reboots: `/lib/firmware` blobs + `WMT.cfg`,
 
 Note the WiFi IP is DHCP and changes between boots. Pin it or read it from the
 USB side (`ssh lupine 'ip -4 addr show wlan0'`) before using the WiFi alias.
+
+## Do NOT write the boot partition from the running system
+
+Tested, and it backfired. `dd if=boot.img of=/dev/mmcblk0p39` on this device
+caused a spontaneous reboot mid-write, and after that reboot every SSH session
+authenticated and then hung on I/O (already-running processes like `fbstatus`
+kept going, which makes it look like a boot loop when it is not). A cold
+power-cycle recovered it, but the write is not trustworthy and a partial one
+could easily leave an unbootable kernel with no shell left to fix it.
+
+A BROM session with mtkclient stays the only safe way to write `boot`.
+Flashing is now rare anyway: rootfs changes (services, scripts, configs) need
+no flash at all.
