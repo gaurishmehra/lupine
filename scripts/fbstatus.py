@@ -107,18 +107,26 @@ def uptime():
     return f"{d}d {h}h {m}m {sec}s" if d else f"{h}h {m}m {sec}s"
 
 
+def carrier(iface):
+    # a gadget netdev keeps its IP after the cable is pulled; carrier tells truth
+    return rd(f"/sys/class/net/{iface}/carrier") == "1"
+
+
 def links():
-    """list of (label, detail, up)"""
+    """list of (label, detail, ip, up)"""
     out = []
-    ip = sh("ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}'")
-    if ip:
+    wup = carrier("wlan0")
+    ip = sh("ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}'") if wup else ""
+    if wup and ip:
         ssid = sh("iw dev wlan0 link | sed -n 's/^[[:space:]]*SSID: //p'")
         sig = sh("iw dev wlan0 link | sed -n 's/^[[:space:]]*signal: //p'")
         out.append(("WiFi", f"{ssid or 'up'}  {sig}".strip(), ip, True))
     else:
-        out.append(("WiFi", "down", "", False))
-    uip = sh("ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}'")
-    out.append(("USB", "tether" if uip else "unplugged", uip, bool(uip)))
+        out.append(("WiFi", "not associated" if wup else "down", "", False))
+
+    uup = carrier("rndis0")
+    uip = sh("ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}'") if uup else ""
+    out.append(("USB", "tether" if uup else "unplugged", uip, uup))
     return out
 
 
