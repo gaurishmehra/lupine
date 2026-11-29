@@ -1,47 +1,51 @@
 #!/usr/bin/env python3
-"""fbstatus: draw a status panel on the RMX2193 panel (mtkfb, 720x1600).
+"""fbstatus: minimal panel for lupine.
 
-No X, no DRM, no fbcon. Render with PIL, blit into /dev/fb0 (stride 2944,
-RGBA), then FBIOPAN_DISPLAY to latch the frame. That pan is required: mtkfb
-does not scan out new pixels until you issue it.
+name · battery · uptime · time to full / left · wifi / usb
+Draw with PIL, blit into /dev/fb0 (real stride), latch with FBIOPAN_DISPLAY.
 
-usage: fbstatus          loop, 5 s refresh
-       fbstatus once     single frame
+usage: fbstatus        loop, 5 s refresh
+       fbstatus once   one frame
 """
 import fcntl, mmap, os, struct, subprocess, sys, time
+from PIL import Image, ImageDraw, ImageFont
 
-# IST regardless of tzdata/localtime
-os.environ["TZ"] = "IST-5:30"
+os.environ["TZ"] = "IST-5:30"          # the box has no RTC and no tzdata guarantee
 try:
     time.tzset()
 except Exception:
     pass
-from PIL import Image, ImageDraw, ImageFont
 
 FB = "/dev/fb0"
 FBIOGET_VSCREENINFO = 0x4600
 FBIOPAN_DISPLAY = 0x4606
 
 W, H = 720, 1600
-MARGIN = 44
+M = 52
 
-BG = (12, 14, 20)
-FG = (232, 236, 244)
-DIM = (128, 138, 158)
+BG = (10, 12, 18)
+FG = (235, 239, 247)
+DIM = (125, 135, 155)
 ACC = (120, 200, 255)
 GRN = (120, 230, 150)
 ORG = (255, 190, 100)
-RED = (255, 120, 120)
+RED = (255, 115, 115)
+LINE = (38, 44, 58)
 
-FONT_DIR = "/usr/share/fonts/dejavu"
-try:
-    F_BIG = ImageFont.truetype(f"{FONT_DIR}/DejaVuSans-Bold.ttf", 170)
-    F_TITLE = ImageFont.truetype(f"{FONT_DIR}/DejaVuSans-Bold.ttf", 54)
-    F_H = ImageFont.truetype(f"{FONT_DIR}/DejaVuSans-Bold.ttf", 34)
-    F_V = ImageFont.truetype(f"{FONT_DIR}/DejaVuSansMono.ttf", 34)
-    F_S = ImageFont.truetype(f"{FONT_DIR}/DejaVuSans.ttf", 28)
-except OSError:
-    F_BIG = F_TITLE = F_H = F_V = F_S = ImageFont.load_default()
+FD = "/usr/share/fonts/dejavu"
+def font(name, size):
+    try:
+        return ImageFont.truetype(f"{FD}/{name}", size)
+    except OSError:
+        return ImageFont.load_default()
+
+F_NAME = font("DejaVuSans-Bold.ttf", 64)
+F_CLK = font("DejaVuSansMono.ttf", 52)
+F_PCT = font("DejaVuSans-Bold.ttf", 210)
+F_LBL = font("DejaVuSans.ttf", 34)
+F_VAL = font("DejaVuSansMono.ttf", 38)
+F_BIG = font("DejaVuSans-Bold.ttf", 44)
+F_SM = font("DejaVuSans.ttf", 30)
 
 
 def sh(cmd, default=""):
@@ -52,127 +56,131 @@ def sh(cmd, default=""):
         return default
 
 
-def bat_pct():
-    st = "/var/lib/batt.state"
+def rd(path, default=""):
     try:
-        q = float(open(st).read().split()[0])
-        return max(0, min(100, round(q / 6000 * 100)))
+        return open(path).read().strip() or default
     except Exception:
-        return None
+        return default
 
 
-def bat_status():
-    return open("/sys/class/power_supply/battery/status").read().strip()
-
-
-def bat_ma():
+def battery():
+    """(percent, status, current_mA, q_mAh)"""
+    pct, q = None, None
     try:
-        return abs(int(open("/sys/class/power_supply/battery/current_now").read()))
+        q = float(open("/var/lib/batt.state").read().split()[0])
+        pct = max(0, min(100, round(q / 6000 * 100)))
     except Exception:
-        return 0
+        pass
+    st = rd("/sys/class/power_supply/battery/status", "?")
+    try:
+        ma = abs(int(rd("/sys/class/power_supply/battery/current_now", "0")))
+    except Exception:
+        ma = 0
+    return pct, st, ma, q
 
 
-def wifi():
-    link = sh("iw dev wlan0 link")
-    ssid = next((l.split(":", 1)[1].strip() for l in link.splitlines()
-                 if l.strip().startswith("SSID:")), None)
-    sig = next((l.split(":", 1)[1].strip() for l in link.splitlines()
-                if l.strip().startswith("signal:")), "")
-    rate = next((l.split(":", 1)[1].strip() for l in link.splitlines()
-                 if l.strip().startswith("tx bitrate:")), "")
-    ip = sh("ip -4 -o addr show wlan0 | awk '{print $4}'")
-    return ssid, sig, rate, ip
+def eta(pct, st, ma, q):
+    if q is None or ma < 30:
+        return "--"
+    cap = 6000.0
+    if st == "Charging":
+        if pct >= 100:
+            return "full"
+        h = (cap - q) / ma
+        label = "full in "
+    else:
+        h = q / ma
+        label = ""
+    if h >= 1:
+        return f"{label}{h:.1f} h"
+    return f"{label}{int(h * 60)} min"
 
 
 def uptime():
     try:
-        secs = float(open("/proc/uptime").read().split()[0])
+        s = float(open("/proc/uptime").read().split()[0])
     except Exception:
         return "?"
-    d, rem = divmod(int(secs), 86400)
-    h, rem = divmod(rem, 3600)
-    m = rem // 60
-    return (f"{d}d {h}h {m}m" if d else f"{h}h {m}m")
+    d, s = divmod(int(s), 86400)
+    h, s = divmod(s, 3600)
+    m = s // 60
+    return f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
 
 
-def mem():
-    info = {}
-    for line in open("/proc/meminfo"):
-        k, v = line.split(":", 1)
-        info[k] = int(v.split()[0])
-    tot = info.get("MemTotal", 1)
-    av = info.get("MemAvailable", 0)
-    return round((tot - av) / tot * 100)
-
-
-def rows(d, y, pairs):
-    for label, value, colour in pairs:
-        d.text((MARGIN, y), label, font=F_H, fill=DIM)
-        d.text((W - MARGIN, y), value, font=F_V, fill=colour, anchor="ra")
-        y += 52
-    return y
+def links():
+    """list of (label, detail, up)"""
+    out = []
+    ip = sh("ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}'")
+    if ip:
+        ssid = sh("iw dev wlan0 link | sed -n 's/^[[:space:]]*SSID: //p'")
+        sig = sh("iw dev wlan0 link | sed -n 's/^[[:space:]]*signal: //p'")
+        out.append(("WiFi", f"{ssid or 'up'}  {sig}".strip(), ip, True))
+    else:
+        out.append(("WiFi", "down", "", False))
+    uip = sh("ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}'")
+    out.append(("USB", "tether" if uip else "unplugged", uip, bool(uip)))
+    return out
 
 
 def frame():
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
 
-    d.text((MARGIN, MARGIN), "lupine", font=F_TITLE, fill=FG)
-    d.text((MARGIN, MARGIN + 66), "Realme Narzo 20 · RMX2193", font=F_S, fill=DIM)
-    d.text((W - MARGIN, MARGIN), time.strftime("%H:%M"), font=F_TITLE,
-           fill=ACC, anchor="ra")
-    d.line([(MARGIN, MARGIN + 116), (W - MARGIN, MARGIN + 116)], fill=(40, 46, 60), width=2)
+    # header
+    d.text((M, M), "lupine", font=F_NAME, fill=FG)
+    d.text((W - M, M + 8), time.strftime("%H:%M"), font=F_CLK, fill=ACC, anchor="ra")
+    d.text((W - M, M + 76), time.strftime("%a %d %b"), font=F_SM, fill=DIM, anchor="ra")
 
-    # ---- battery
-    pct = bat_pct()
-    st = bat_status()
-    y = MARGIN + 150
+    # battery
+    pct, st, ma, q = battery()
+    y = M + 170
+    col = (GRN if pct is not None and pct > 40 else
+           ORG if pct is not None and pct > 15 else RED)
     if pct is None:
-        d.text((MARGIN, y), "--", font=F_BIG, fill=DIM)
+        d.text((M, y), "--", font=F_PCT, fill=DIM)
+        pw = 300
     else:
-        col = GRN if pct > 40 else ORG if pct > 15 else RED
-        d.text((MARGIN, y - 20), f"{pct}", font=F_BIG, fill=col)
-        wnum = d.textlength(str(pct), font=F_BIG)
-        d.text((MARGIN + wnum + 8, y + 90), "%", font=F_H, fill=col)
+        d.text((M, y), f"{pct}", font=F_PCT, fill=col)
+        pw = d.textlength(f"{pct}", font=F_PCT)
+        d.text((M + pw + 14, y + 128), "%", font=F_BIG, fill=col)
+        pw += 90
 
-        bx, by, bw, bh = MARGIN, y + 190, W - 2 * MARGIN, 34
-        d.rounded_rectangle([bx, by, bx + bw, by + bh], 17, outline=(60, 68, 86), width=2)
-        fillw = int((bw - 8) * pct / 100)
-        if fillw > 4:
-            d.rounded_rectangle([bx + 4, by + 4, bx + 4 + fillw, by + bh - 4], 13, fill=col)
+    bx, by, bw, bh = M, y + 258, W - 2 * M, 40
+    d.rounded_rectangle([bx, by, bx + bw, by + bh], 20, outline=(66, 74, 94), width=3)
+    fw = int((bw - 10) * (pct or 0) / 100)
+    if fw > 6:
+        d.rounded_rectangle([bx + 5, by + 5, bx + 5 + fw, by + bh - 5], 15, fill=col)
 
-        detail = f"{st.lower()} · {bat_ma()} mA"
-        d.text((MARGIN, y + 244), detail, font=F_S, fill=DIM)
+    line = f"{st.lower()} · {ma} mA"
+    d.text((M, by + 66), line, font=F_LBL, fill=DIM)
 
-    y = MARGIN + 470
-    d.line([(MARGIN, y - 24), (W - MARGIN, y - 24)], fill=(40, 46, 60), width=2)
+    # time to full / left
+    e = eta(pct, st, ma, q)
+    label = "time to full" if st == "Charging" else "time left"
+    y = by + 150
+    d.text((M, y), label, font=F_LBL, fill=DIM)
+    d.text((W - M, y - 10), e, font=F_BIG, fill=FG, anchor="ra")
 
-    # ---- wifi
-    ssid, sig, rate, ip = wifi()
-    y = rows(d, y, [
-        ("wifi", ssid or "down", GRN if ssid else RED),
-        ("ip", ip or "-", FG),
-        ("signal", sig or "-", FG),
-        ("rate", rate or "-", FG),
-    ])
+    # uptime
+    y += 110
+    d.line([(M, y), (W - M, y)], fill=LINE, width=2)
+    y += 34
+    d.text((M, y), "uptime", font=F_LBL, fill=DIM)
+    d.text((W - M, y - 6), uptime(), font=F_VAL, fill=FG, anchor="ra")
 
-    # ---- system
-    y += 20
-    d.line([(MARGIN, y - 10), (W - MARGIN, y - 10)], fill=(40, 46, 60), width=2)
-    y += 24
-    sessions = sh("ps | grep -c sshd-session", "0")
-    y = rows(d, y, [
-        ("uptime", uptime(), FG),
-        ("load", open("/proc/loadavg").read().split()[0], FG),
-        ("ram", f"{mem()}%", FG),
-        ("ssh", f"{sessions} session(s)", FG),
-        ("cpu temp", sh("cat /sys/class/thermal/thermal_zone0/temp | cut -c1-2").strip() + " °C"
-         if sh("cat /sys/class/thermal/thermal_zone0/temp") else "-", FG),
-    ])
+    # links
+    y += 120
+    d.line([(M, y - 30), (W - M, y - 30)], fill=LINE, width=2)
+    for name, detail, ip, up in links():
+        dot = GRN if up else (70, 78, 96)
+        d.ellipse([M, y + 12, M + 22, y + 34], fill=dot)
+        d.text((M + 42, y), name, font=F_BIG, fill=FG if up else DIM)
+        d.text((W - M, y + 4), ip or detail, font=F_SM,
+               fill=FG if up else DIM, anchor="ra")
+        if up and ip:
+            d.text((M + 42, y + 52), detail, font=F_SM, fill=DIM)
+        y += 110 if (up and ip) else 78
 
-    d.text((MARGIN, H - MARGIN - 28), "ssh lupine-wifi", font=F_S, fill=DIM)
-    d.text((W - MARGIN, H - MARGIN - 28), "mtkfb · no DRM", font=F_S,
-           fill=DIM, anchor="ra")
     return img
 
 
@@ -180,11 +188,9 @@ def blit(img):
     fd = os.open(FB, os.O_RDWR)
     var = bytearray(160)
     fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var)
-    xvirt = struct.unpack_from("I", var, 8)[0]
-    yvirt = struct.unpack_from("I", var, 12)[0]
+    xvirt, yvirt = struct.unpack_from("II", var, 8)
     stride = xvirt * 4
-    size = stride * yvirt
-    m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    m = mmap.mmap(fd, stride * yvirt, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
     raw = img.convert("RGBA").tobytes()
     for y in range(min(H, yvirt)):
         off = y * stride
