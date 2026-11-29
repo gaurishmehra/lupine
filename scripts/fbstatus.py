@@ -214,11 +214,13 @@ def main():
     while True:
         try:
             blit(frame())
+            if os.environ.get("FBSTATUS_DEBUG"):
+                print("frame", time.strftime("%H:%M:%S"), flush=True)
         except Exception as e:
             print("fbstatus:", e, file=sys.stderr)
         if once:
             break
-        time.sleep(5)
+        time.sleep(2)
 
 
 if __name__ == "__main__":
