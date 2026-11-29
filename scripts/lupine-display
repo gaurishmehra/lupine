@@ -1,0 +1,75 @@
+#!/bin/sh
+# lupine-display: control the RMX2193 panel backlight.
+#
+#   lupine-display 40          set brightness to 40 %
+#   lupine-display on          backlight on at the last used level
+#   lupine-display off         backlight off (panel keeps scanning, just dark)
+#   lupine-display toggle
+#   lupine-display status      current level
+#
+# The LED takes 0..max_brightness (4095 here); this works in percent.
+
+LED=/sys/class/leds/lcd-backlight
+STATE=/var/lib/lcd-brightness
+
+raw_now() { cat "$LED/brightness" 2>/dev/null || echo 0; }
+max()     { cat "$LED/max_brightness" 2>/dev/null || echo 4095; }
+
+set_pct() {
+	p=$1
+	[ "$p" -lt 0 ] && p=0
+	[ "$p" -gt 100 ] && p=100
+	m=$(max)
+	r=$((p * m / 100))
+	[ "$p" -gt 0 ] && [ "$r" -lt 1 ] && r=1
+	echo "$r" > "$LED/brightness" || { echo "cannot write $LED/brightness" >&2; exit 1; }
+	if [ "$p" -gt 0 ]; then
+		mkdir -p "$(dirname "$STATE")"
+		echo "$p" > "$STATE"
+	fi
+}
+
+pct_now() {
+	m=$(max); r=$(raw_now)
+	[ "$m" -gt 0 ] || { echo 0; return; }
+	echo $(((r * 100 + m / 2) / m))
+}
+
+last_pct() {
+	p=$(cat "$STATE" 2>/dev/null)
+	case "$p" in ''|*[!0-9]*) p=40;; esac
+	[ "$p" -lt 1 ] && p=40
+	echo "$p"
+}
+
+case "$1" in
+	""|status)
+		echo "brightness: $(pct_now)% ($(raw_now)/$(max))"
+		[ -z "$1" ] && echo "usage: lupine-display <1-100>|on|off|toggle|status"
+		;;
+	on)
+		set_pct "$(last_pct)"
+		echo "brightness: $(pct_now)%"
+		;;
+	off)
+		set_pct 0
+		echo "brightness: 0%"
+		;;
+	toggle)
+		if [ "$(raw_now)" -gt 0 ]; then
+			echo "$(last_pct)" > "$STATE"
+			set_pct 0
+			echo "brightness: 0%"
+		else
+			set_pct "$(last_pct)"
+			echo "brightness: $(pct_now)%"
+		fi
+		;;
+	*)
+		case "$1" in
+			*[!0-9]*) echo "usage: lupine-display <1-100>|on|off|toggle|status" >&2; exit 2;;
+		esac
+		set_pct "$1"
+		echo "brightness: $(pct_now)%"
+		;;
+esac

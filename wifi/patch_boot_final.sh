@@ -27,7 +27,7 @@ fi
 
 # pmOS minboot fbstatus
 if [ -x /sysroot/usr/local/bin/fbstatus ]; then
-	echo 160 > /sys/devices/platform/leds-mt65xx/leds/lcd-backlight/brightness 2>/dev/null
+	chroot /sysroot /usr/local/bin/lupine-display on >/dev/null 2>&1
 	chroot /sysroot /usr/local/bin/fbstatus >/sysroot/var/log/fbstatus.log 2>&1 &
 fi
 
