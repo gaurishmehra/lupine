@@ -261,3 +261,32 @@ nicCfgChipCapPhyCap: illegle ucWifiPath 0
 Next things to try: find where `ucWifiPath` is supposed to come from (it is
 reported by the chip's phy-cap event, so a firmware/NVRAM variant issue is
 plausible), and compare EAPOL TX against a known-good driver.
+
+## NVRAM: how Android uploads it, and why we stopped there
+
+The gen4m driver in this tree does **not** read `/data/nvram/...` itself;
+`nvram_read()` in `os/linux/platform.c` is `#if 0`'d out. Calibration arrives
+from userspace as a single write to `/dev/wmtWifi`:
+
+```
+"WR-BUF:NVRAM" || <contents of /data/nvram/APCFG/APRDEB/WIFI>
+```
+
+one write() call, 12-byte header plus file. `wmt_cdev_wifi.c` parses it and
+calls `wlanNvramBufHandler()`, which fills `g_aucNvram` and marks
+`g_NvramFsm = NVRAM_STATE_READY`. Before that the driver logs
+`Nvram not available` and runs with no MAC or calibration.
+
+Doing it after a power cycle *did* apply the calibration: wlan0's MAC changed
+from `00:08:22:...` to the stock `20:cd:6e:3e:a9:e1` from the file. But the
+handler also calls `wlanNvramUpdateOnTestMode()`, and after that the adapter
+refuses to come up: `wlan0` stays DOWN and `iw dev wlan0 scan` returns zero
+BSS, even after `echo 0/1 > /dev/wmtWifi`.
+
+So the upload has to happen at the right point relative to adapter init, which
+is what the Android HAL sequences. Uploading it after `do_wlan_drv_init` leaves
+the driver in test mode and breaks scanning. Next attempt should upload it
+before the WLAN adapter initialises, or avoid the test-mode path.
+
+State before that experiment: association worked on WPA2 and WPA3, handshake
+stalled at msg 3. That is still the real blocker.
