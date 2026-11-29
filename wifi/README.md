@@ -134,3 +134,56 @@ dmesg | grep -iE "wmt|wlan|consys"
 Note `do_connectivity_driver_init()` has a `static int init_before` guard, so a
 failed attempt poisons the rest of that boot. Reboot between attempts, not just
 re-run.
+
+## Update: HIF mode found, transport still silent
+
+`wmt_launcher` also calls a second ioctl before power-on, and it was the missing
+piece for STP:
+
+```
+/dev/stpwmt   WMT_IOCTL_SET_STP_MODE = _IOW(0xa0, 5, int) = 0x4004a005
+arg = STP_BTIF_FULL (0x03) | (WMT_FM_COMM (2) << 4) = 0x23
+```
+
+With that call added to `wmt-init`, the driver logs `WMT HIF info added` and
+`wmt_core_stp_init` gets past the `no hif info!` abort. `wmt-init` should be run
+with the full sequence now: SET_CHIP_ID, DO_MODULE_INIT, SET_STP_MODE, then write
+`1` to `/dev/wmtWifi`.
+
+`DO_MODULE_INIT` returns `-2` on this kernel because Bluetooth and GPS are
+disabled in the config. That is harmless; ignore it.
+
+What happens next:
+
+- consys powers on, chip id reads back (`0x10020501`, HW/FW `0x8a00`);
+- the ROM patch request goes out;
+- no reply arrives, `wmt_ctrl_ul_cmd` times out after 6 s, and because it never
+  clears `WMT_STAT_CMD`, every later attempt reports `cmd buf is occupied`.
+
+Evidence that nothing comes back at all:
+
+```
+291: ... mtk btif rx dma irq        -> 0 0 0 0 0 0 0 0
+292: ... BTIF_WAKEUP_IRQ            -> 0 0 0 0 0 0 0 0
+```
+
+Zero RX interrupts. The host writes, the chip is silent.
+
+## Remaining hypotheses
+
+1. `STP_BTIF_FULL` is the wrong transport for this device. Options are
+   `STP_UART_FULL` (0x01) and `STP_SDIO` (0x04); retry with
+   `wmt-init 0x6768 1` for FM I2C, and edit the mode constant for UART.
+   The stock `wmt_launcher` binary would settle this, and no config file with
+   the answer was found in `/vendor/etc` (only `wifi/wpa_supplicant.conf`).
+2. BTIF needs explicit pinmux/clock. `consys_set_if_pinmux()` exists in
+   `mt6768.c` but has **no callers** anywhere in the tree, so it never runs.
+3. Firmware variant mismatch (`soc1_0` vs `soc3_0`) cannot explain a silent ROM
+   command channel, which works before any patch is loaded.
+
+## Cheap quality-of-life fix for testing
+
+`wmt_ctrl_ul_cmd()` sets `WMT_STAT_CMD` and never clears it on timeout, so one
+failed attempt bricks the driver until reboot. Clearing the bit before every
+early return in that function would allow multiple attempts per boot, which
+matters when trying the three transport modes.
