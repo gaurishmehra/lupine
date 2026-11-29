@@ -39,8 +39,18 @@ ocv_percent() {
 frame() {
 	[ -n "$IIO" ] || { echo "no PMIC BATADC found"; return 1; }
 
-	mv=$(rd "$IIO/in_voltage0_BATADC_input")
-	cur=$(rd "$B/current_now")          # mA, negative while charging
+	# average 5 samples 200 ms apart: the PMIC ADC jitters ~8 mV and the
+	# charger current swings, which the IR correction would turn into fake
+	# percent movement.
+	_mvs=""; _curs=""; _k=0
+	while [ $_k -lt 5 ]; do
+		_mvs="$_mvs $(rd "$IIO/in_voltage0_BATADC_input")"
+		_curs="$_curs $(rd "$B/current_now")"
+		_k=$((_k + 1))
+		[ $_k -lt 5 ] && sleep 0.2
+	done
+	mv=$(echo $_mvs | awk '{s=0;n=0;for(i=1;i<=NF;i++){s+=$i;n++};printf "%.0f", s/n}')
+	cur=$(echo $_curs | awk '{s=0;n=0;for(i=1;i<=NF;i++){s+=$i;n++};printf "%.0f", s/n}')
 	st=$(rd "$B/status")
 	t=$(rd "$B/temp")                   # 0.1 C
 	gauge=$(rd "$B/capacity")           # known broken, shown for contrast
@@ -51,7 +61,14 @@ frame() {
 	# terminal voltage -> open circuit voltage
 	ocv=$(awk -v mv="$mv" -v i="$cur" -v r="$R_MOHM" \
 		'BEGIN{printf "%.3f", (mv + i * r / 1000.0) / 1000.0}')
-	pct=$(ocv_percent "$ocv")
+	pct_new=$(ocv_percent "$ocv")
+	pct=$(cat /tmp/battop.pct 2>/dev/null || echo "$pct_new")
+	# only move the displayed value if it changed by more than 2 points
+	_d=$(awk -v a="$pct_new" -v b="$pct" 'BEGIN{d=a-b; print (d<0?-d:d)}')
+	if [ "$_d" -gt 2 ] 2>/dev/null; then
+		pct="$pct_new"
+		echo "$pct" > /tmp/battop.pct
+	fi
 	ma=$(awk -v i="$cur" 'BEGIN{printf "%d", (i<0?-i:i)}')
 	watts=$(awk -v mv="$mv" -v i="$cur" 'BEGIN{a=(i<0?-i:i);printf "%.2f",(mv/1000.0)*(a/1000.0)}')
 	deg=$(awk -v t="$t" 'BEGIN{printf "%.1f", t/10}')
@@ -81,7 +98,7 @@ frame() {
 	done
 
 	printf '\n'
-	printf '  '; c 1; printf 'lupine'; cr; c 2; printf ' · battery (PMIC ADC + OCV)'; cr; printf '\n\n'
+	printf '  '; c 1; printf 'lupine'; cr; c 2; printf ' · battery (PMIC ADC + OCV, ±5%%)'; cr; printf '\n\n'
 	printf '  '; c 1; printf '%3s%%' "$pct"; cr; printf '  '
 	c "$col"; printf '%s%s' "$fill" "$empty"; cr; printf '\n  '
 	c "$col"; printf '%s' "$st"; cr; printf '\n\n'
