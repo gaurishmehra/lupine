@@ -209,3 +209,55 @@ One mode per boot: `wmt_dev` latches a static `hif_info` flag on the first
 Next cheap experiment if anyone picks this up: try `0x01` and `0x04`. The odds
 are low for a SOC part (BTIF is the expected transport), but it costs one reboot
 each and rules the transport out.
+
+## The real missing piece: a userspace launcher
+
+`srh_rom_patch` and `srh_patch` are not chip commands. The kernel hands them to
+userspace through `read(/dev/stpwmt)`, and userspace answers by supplying the
+patch list (`WMT_IOCTL_SET_ROM_PATCH_INFO`, `WMT_IOCTL_SET_PATCH_INFO`) and
+writing `"ok"` back. Android's `wmt_launcher` does this. We had no daemon, which
+is why every power-on timed out after 6 s.
+
+A ready-made implementation for the same chip family exists in
+`zavolo/redmi9-kitkat`, `device/xiaomi/lancelot/wmt/wmt_launcher.c`. The ported
+version is `wifi/wmt_launcher.c` (Android logging replaced, `strlcpy` replaced,
+built with the device's gcc).
+
+With it running:
+
+- firmware is parsed from the `*_hdr.bin` files, `ALPS` magic at offset 16,
+  address at 24 with the low byte masked off, patch type in the last byte;
+- `consys` powers on for real: `CONSYS-HW-PWR-ON, finish(0)`;
+- `wlan0`, `wlan1`, `p2p0` appear;
+- `iw scan` returns real APs with signal levels, 2.4 and 5 GHz;
+- WPA2-PSK and WPA3-SAE both associate.
+
+## Where it stops now
+
+The 4-way handshake. On two different APs (a WPA2-PSK router and a WPA3-SAE
+hotspot) the AP retransmits EAPOL message 1 and never sends message 3, so the
+key is never installed and no DHCP lease is obtained.
+
+```
+RX message 1 of 4-Way Handshake
+Sending EAPOL-Key 2/4
+RX message 1 of 4-Way Handshake     <- AP repeats
+...
+reason 10015 (4-way handshake timeout)
+```
+
+The PSK was verified against the laptop's NetworkManager profile, and the AP
+advertises plain WPA2-PSK/CCMP with RSN capabilities `0x0000` (no PMF). So the
+password and the AP policy are ruled out. The client's message 2 is either not
+reaching the AP or being rejected.
+
+Related warning at every wlan init, still present after placing the stock NVRAM
+at `/data/nvram/APCFG/APRDEB/WIFI` (the path `platform.c` actually opens):
+
+```
+nicCfgChipCapPhyCap: illegle ucWifiPath 0
+```
+
+Next things to try: find where `ucWifiPath` is supposed to come from (it is
+reported by the chip's phy-cap event, so a firmware/NVRAM variant issue is
+plausible), and compare EAPOL TX against a known-good driver.
