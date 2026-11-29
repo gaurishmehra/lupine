@@ -80,20 +80,22 @@ and that completion should come from the connsys command IRQ.
 
 ## The likely cause
 
-`/proc/interrupts` has the log line registered:
+First theory, now partly disproven: IRQ 292 is not missing. It is requested by
+`wmt_plat_eirq_ctrl(PIN_BGF_EINT, PIN_STA_INIT)` as `BTIF_WAKEUP_IRQ` during
+`wmt-init`, which is why it is absent from `/proc/interrupts` after a plain
+boot. The `enable_irq_wake ... iret(-6)` line is harmless (ENXIO, no wakeup
+support on that line); `request_irq` itself succeeded.
+
+So the stall is in the STP command handshake, not the IRQ plumbing. The very
+first ROM-patch upload marks the command buffer busy and never completes, and
+the retry loop keeps reporting the same owner:
 
 ```
-294: ... MT_SYSIRQ 287 Edge CONN_LOG_IRQ
+wmt_ctrl_ul_cmd: cmd buf is occupied by (srh_rom_patch)
 ```
 
-IRQ 292 (the one the driver logs as "get irq id(292) and irq trigger flag(8) from
-DT") is **not** in `/proc/interrupts`, so its `request_irq` either failed or
-never happened. No completion, no progress.
-
-The consys node in the vendor DTB declares three interrupts
-(`<0 0x11c 8 0 0x4e 8 0 0x11f 1>`), which map to hwirqs 284, 78 and 287, not to
-292. So the driver and the DTB disagree about which IRQ is which. That is the
-first thing to fix.
+That points at the chip-side accept of the patch command, or at the patch
+metadata itself (IP/FW version gating), not at the host interrupt.
 
 ## Next steps, in order
 
