@@ -103,8 +103,8 @@ def uptime():
         return "?"
     d, s = divmod(int(s), 86400)
     h, s = divmod(s, 3600)
-    m = s // 60
-    return f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
+    m, sec = divmod(s, 60)
+    return f"{d}d {h}h {m}m {sec}s" if d else f"{h}h {m}m {sec}s"
 
 
 def links():
