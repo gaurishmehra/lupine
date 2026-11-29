@@ -62,6 +62,14 @@ frame() {
 	ocv=$(awk -v mv="$mv" -v i="$cur" -v r="$R_MOHM" \
 		'BEGIN{printf "%.3f", (mv + i * r / 1000.0) / 1000.0}')
 	pct_new=$(ocv_percent "$ocv")
+	# prefer the coulomb counter from battd when it is fresh
+	if [ -f /var/lib/batt.state ]; then
+		read _q _ts < /var/lib/batt.state 2>/dev/null
+		_now=$(date +%s)
+		if [ -n "$_q" ] && [ -n "$_ts" ] && [ $((_now - _ts)) -lt 90 ]; then
+			pct_new=$(awk -v q="$_q" -v c=6000 'BEGIN{printf "%.0f", q/c*100}')
+		fi
+	fi
 	pct=$(cat /tmp/battop.pct 2>/dev/null || echo "$pct_new")
 	# only move the displayed value if it changed by more than 2 points
 	_d=$(awk -v a="$pct_new" -v b="$pct" 'BEGIN{d=a-b; print (d<0?-d:d)}')

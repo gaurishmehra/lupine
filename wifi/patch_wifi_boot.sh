@@ -40,6 +40,12 @@ if [ -x /sysroot/usr/local/bin/wmt-launcher ]; then
 fi
 
 '''
+block = block + '''# battery coulomb counter daemon
+if [ -x /sysroot/usr/local/bin/battd ]; then
+	chroot /sysroot /usr/local/bin/battd >/sysroot/var/log/battd.log 2>&1 &
+fi
+
+'''
 s = s.replace(anchor, block + anchor, 1)
 open(p, 'w').write(s)
 print('patched')

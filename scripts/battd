@@ -1,0 +1,96 @@
+#!/bin/sh
+# battd: coulomb-counting battery state for lupine, no Android needed.
+#
+# The vendor gauge's counters are frozen (charge_now/charge_counter never move),
+# but the current sensor is live. So integrate current over time into an mAh
+# counter, anchored to an OCV estimate when we have no state (or when the pack
+# has been resting). State lives in /var/lib/batt.state so it survives reboots.
+#
+#   battd            run in foreground (put it in the boot hook)
+#   battd once       take one sample and exit
+
+B=/sys/class/power_supply/battery
+IIO=$(for d in /sys/bus/iio/devices/iio:device*/; do
+	[ -e "$d/in_voltage0_BATADC_input" ] && echo "$d" && break
+done)
+ST=/var/lib/batt.state
+CAP=6000          # mAh
+R_MOHM=50
+INTERVAL=10
+
+rd() { cat "$1" 2>/dev/null; }
+
+ocv_pct() {
+	awk -v v="$1" 'BEGIN{
+		n = split("4.40 4.32 4.24 4.16 4.08 4.00 3.93 3.86 3.79 3.73 3.68 3.62 3.55 3.45 3.30", V, " ");
+		m = split("100 94 87 79 71 62 54 45 36 27 19 11 6 3 0", P, " ");
+		if (v >= V[1]) { print 100; exit }
+		for (i = 2; i <= n; i++) {
+			if (v >= V[i]) {
+				printf "%.1f", P[i-1] + (P[i]-P[i-1]) * (v-V[i]) / (V[i-1]-V[i]);
+				exit
+			}
+		}
+		print 0
+	}'
+}
+
+sample() {
+	mv=$(rd "$IIO/in_voltage0_BATADC_input")
+	cur=$(rd "$B/current_now")
+	[ -n "$mv" ] || return 1
+	[ -n "$cur" ] || cur=0
+	echo "$mv $cur"
+}
+
+read_state() {
+	[ -f "$ST" ] || return 1
+	read q ts < "$ST" 2>/dev/null
+	[ -n "$q" ] || return 1
+	return 0
+}
+
+write_state() {
+	mkdir -p "$(dirname "$ST")"
+	printf '%s %s\n' "$1" "$(date +%s)" > "$ST.tmp" && mv "$ST.tmp" "$ST"
+}
+
+step() {
+	set -- $(sample) || return 1
+	mv=$1; cur=$2
+
+	ocv=$(awk -v m="$mv" -v i="$cur" -v r="$R_MOHM" 'BEGIN{printf "%.3f",(m+i*r/1000)/1000}')
+	pct=$(ocv_pct "$ocv")
+
+	now=$(date +%s)
+	if read_state; then
+		dt=$((now - ts))
+		[ $dt -gt 600 ] && dt=600      # ignore long gaps (suspended/powered off)
+		q=$(awk -v q="$q" -v i="$cur" -v dt="$dt" -v cap="$CAP" 'BEGIN{
+			q2 = q - i*dt/3600;
+			if (q2 < 0) q2 = 0; if (q2 > cap) q2 = cap;
+			printf "%.1f", q2 }')
+		# if the pack has been at rest for a while, ease toward OCV
+		ac=$(awk -v i="$cur" 'BEGIN{print (i<0?-i:i)}')
+		if [ "$ac" -lt 40 ] 2>/dev/null; then
+			oq=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
+			q=$(awk -v q="$q" -v o="$oq" 'BEGIN{printf "%.1f", q*0.9 + o*0.1}')
+		fi
+	else
+		q=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
+	fi
+
+	write_state "$q"
+	return 0
+}
+
+if [ "$1" = once ]; then
+	step && cat "$ST"
+	exit $?
+fi
+
+step
+while :; do
+	sleep "$INTERVAL"
+	step
+done
