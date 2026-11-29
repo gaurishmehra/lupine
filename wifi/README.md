@@ -1,0 +1,134 @@
+# Native WiFi: how far it got
+
+Status: the stack loads, the chip answers on the bus, and power-on starts. It
+does not finish. There is no `wlan0`. This file records exactly where it stops
+so the next session does not repeat the work.
+
+## What works
+
+1. **Driver graft.** `LineageOS/android_kernel_xiaomi_mt6768`, branch
+   `lineage-20`, is kernel 4.14.320 for the same MT6768/MT6769 family and carries
+   the full `drivers/misc/mediatek/connectivity` tree. Copied `common/`,
+   `wlan/`, `conninfra/` over the stub. Stripped `-Werror` from the grafted
+   Makefiles (host GCC 15 is stricter than their toolchain).
+2. **Build wiring.** `CONFIG_WLAN_DRV_BUILD_IN=y`, GPS and FM disabled. The
+   donor Makefile builds `wmt_drv`, `wlan/adaptor` and `wlan/core/gen4m`
+   straight into `Image.gz` (`MTK_WCN_REMOVE_KERNEL_MODULE`). Do **not** add
+   `conninfra/` to the build: its Makefile wants `platform/mt6768/*.o` and that
+   directory does not exist in any public tree found so far. The consys driver
+   comes from `common/` in this generation.
+3. **Firmware.** Extracted from `super` without lpunpack (`lpparse.py` reads the
+   liblp metadata and carves the 8 vendor extents). Files needed, all from
+   `/vendor/firmware`:
+   - `WMT_SOC.cfg`
+   - `WIFI_RAM_CODE_soc1_0_1a_1.bin`
+   - `soc1_0_patch_mcu_1a_1_hdr.bin`
+   - `soc1_0_ram_mcu_1a_1_hdr.bin`
+   - `soc1_0_ram_wifi_1a_1_hdr.bin`
+   - `soc1_0_ram_bt_1a_1_hdr.bin`
+4. **Firmware visibility.** The kernel resolves `request_firmware()` paths
+   against the initramfs root, not the chroot, because minboot never
+   `switch_root`s. minboot now bind-mounts `/sysroot/lib/firmware` onto
+   `/lib/firmware` and `/sysroot/vendor/firmware` onto `/vendor/firmware`.
+5. **Userspace trigger.** `wifi/wmt-init.c` is what Android's `wmt_loader` does:
+   - `ioctl(/dev/wmtdetect, COMBO_IOCTL_SET_CHIP_ID, 0x6768)`
+     (`_IOW('w', 1, int)` = `0x40047701`)
+   - `ioctl(/dev/wmtdetect, COMBO_IOCTL_DO_MODULE_INIT, 0x6768)`
+     (`_IOR('w', 4, int)` = `0x80047704`)
+
+   The second call runs `do_common_drv_init()` -> consys platform driver ->
+   `do_wlan_drv_init()`.
+6. **SDIO duplicate fix.** `sdio_detect_init()` at boot and `hif_sdio_init()`
+   during loader init both register the driver name `mtk_sdio_client`. On a SOC
+   chip neither matters; `do_common_drv_init()` now skips the HIF-SDIO init when
+   `wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC`. Without this the `-EBUSY`
+   propagates and aborts the whole init.
+7. **Proof of life.** After all of the above the log shows:
+
+```
+do_common_drv_init:common driver init finish:0
+do_wlan_drv_init:WMT-WIFI char dev init, ret:0
+pmosprobe: 18000000.wifi
+wlan 18000000.wifi: assigned reserved memory node wifi-reserve-memory
+mtk_wcn_wmt_wlan_reg:wmt wlan cb register
+do_wlan_drv_init:WLAN-GEN4 driver init, ret:0
+```
+
+   `/dev/wmtWifi` exists (major 493) and accepts `1` to power the chip on.
+
+## Where it stops
+
+`echo 1 > /dev/wmtWifi` starts power-on. The chip is detected:
+
+```
+polling_consys_chipid: consys version id(0x10020501)
+polling_consys_chipid: consys HW version id(0x8a00)
+polling_consys_chipid: consys FW version id(0x8a00)
+```
+
+Then the ROM patch upload never gets a slot:
+
+```
+wmt_ctrl_ul_cmd: cmd buf is occupied by (srh_rom_patch)
+mtk_wcn_soc_rom_patch_dwn: failed to get patch (type: 0, ret: -1)
+mtk_wcn_consys_hw_pwr_on: CONSYS-HW-PWR-ON, finish(-1)
+WIFI_write: WMT turn on WIFI fail!
+```
+
+The command buffer is marked busy by a command whose completion never arrives,
+and that completion should come from the connsys command IRQ.
+
+## The likely cause
+
+`/proc/interrupts` has the log line registered:
+
+```
+294: ... MT_SYSIRQ 287 Edge CONN_LOG_IRQ
+```
+
+IRQ 292 (the one the driver logs as "get irq id(292) and irq trigger flag(8) from
+DT") is **not** in `/proc/interrupts`, so its `request_irq` either failed or
+never happened. No completion, no progress.
+
+The consys node in the vendor DTB declares three interrupts
+(`<0 0x11c 8 0 0x4e 8 0 0x11f 1>`), which map to hwirqs 284, 78 and 287, not to
+292. So the driver and the DTB disagree about which IRQ is which. That is the
+first thing to fix.
+
+## Next steps, in order
+
+1. Work out how `mtk_wcn_consys_read_irq_info_from_dts()` maps DT interrupts to
+   the two ids it uses (292 and 294). It delegates to
+   `wmt_consys_ic_ops->consys_ic_read_irq_info_from_dts`, so find which ops table
+   is in use in this build and what indices it asks for. A one-entry DTB or
+   table fix may be all that is missing.
+2. If the IRQ turns out to be fine, the stall moves to the STP handshake. In that
+   case compare against a stock boot with `wmt_launcher` running, or look at
+   `mnnoee/mt6789-connectivity` (same stack, mainline, documented) for the
+   ordering.
+3. `conninfra/` remains unbuilt. It is not needed for consys on this generation,
+   and the platform glue for mt6768 does not seem to be public.
+
+## Rebuild and test loop
+
+```
+# kernel
+cd /path/to/kernel && make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz
+# image, using the pmOS chroot initramfs
+sh mkimg.sh dto-probe.dtb /tmp/boot-wifi.img
+# flash (phone in BROM)
+cd ~/Downloads/mtkclient && python3 mtk.py w boot /tmp/boot-wifi.img
+```
+
+Then, after boot:
+
+```
+dmesg -C
+/usr/local/bin/wmt-init 0x6768
+echo 1 > /dev/wmtWifi
+dmesg | grep -iE "wmt|wlan|consys"
+```
+
+Note `do_connectivity_driver_init()` has a `static int init_before` guard, so a
+failed attempt poisons the rest of that boot. Reboot between attempts, not just
+re-run.
