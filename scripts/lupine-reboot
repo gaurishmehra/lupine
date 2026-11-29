@@ -1,0 +1,10 @@
+#!/bin/sh
+# Reboot lupine. PID 1 is busybox running minboot, so plain `reboot` does
+# nothing; this asks the kernel directly.
+echo "[lupine] reboot requested" > /dev/kmsg 2>/dev/null
+sync
+sync
+busybox reboot -f 2>/dev/null && exit 0
+echo b > /proc/sysrq-trigger 2>/dev/null
+echo "reboot failed" >&2
+exit 1

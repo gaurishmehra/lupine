@@ -1,0 +1,12 @@
+#!/bin/sh
+# Power off lupine. PID 1 is busybox running minboot, so plain `poweroff` does
+# nothing; this asks the kernel directly.
+echo "[lupine] poweroff requested" > /dev/kmsg 2>/dev/null
+sync
+sync
+# blank the panel first; it makes the shutdown look deliberate
+echo 0 > /sys/class/leds/lcd-backlight/brightness 2>/dev/null
+busybox poweroff -f 2>/dev/null && exit 0
+echo o > /proc/sysrq-trigger 2>/dev/null
+echo "poweroff failed" >&2
+exit 1
