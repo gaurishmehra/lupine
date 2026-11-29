@@ -1,0 +1,18 @@
+--- /tmp/donor/drivers/misc/mediatek/connectivity/common/common_main/platform/mt6768.c	2026-11-29 21:06:17.352513325 +0530
++++ /home/gaurish/Downloads/src/android_kernel_realme_moon/drivers/misc/mediatek/connectivity/common/common_main/platform/mt6768.c	2026-11-29 21:56:08.933784945 +0530
+@@ -566,6 +566,7 @@
+ #endif
+ 
+ 	if (enable) {
++		consys_set_if_pinmux(MTK_WCN_BOOL_TRUE);
+ #if CONSYS_PWR_ON_OFF_API_AVAILABLE
+ 		iRet = clk_prepare_enable(clk_scp_conn_main);
+ 		if (iRet)
+@@ -667,6 +668,7 @@
+ 		CONSYS_REG_WRITE(conn_reg.spm_base + CONSYS_SPM_DDR_EN_OFFSET, CONSYS_SPM_DDR_EN_VALUE);
+ #endif /* CONSYS_PWR_ON_OFF_API_AVAILABLE */
+ 	} else {
++		consys_set_if_pinmux(MTK_WCN_BOOL_FALSE);
+ #if CONSYS_PWR_ON_OFF_API_AVAILABLE
+ 		clk_disable_unprepare(clk_scp_conn_main);
+ 		WMT_PLAT_PR_DBG("clk_disable_unprepare(clk_scp_conn_main) calling\n");

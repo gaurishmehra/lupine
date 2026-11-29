@@ -1,0 +1,21 @@
+--- /tmp/donor/drivers/misc/mediatek/connectivity/common/common_detect/drv_init/common_drv_init.c	2026-11-29 21:06:17.343377320 +0530
++++ /home/gaurish/Downloads/src/android_kernel_realme_moon/drivers/misc/mediatek/connectivity/common/common_detect/drv_init/common_drv_init.c	2026-11-29 21:36:21.643410692 +0530
+@@ -31,10 +31,14 @@
+ 
+ 	wmt_detect_set_chip_type(chip_id);
+ 
+-	/* HIF-SDIO driver init */
+-	i_ret_tmp = mtk_wcn_hif_sdio_drv_init();
+-	i_ret += i_ret_tmp;
+-	WMT_DETECT_PR_DBG("HIF-SDIO driver init, i_ret:%d\n", i_ret);
++	/* HIF-SDIO driver init. On a SOC chip (consys) this driver is not used,
++	 * and sdio_detect_init() has already registered the same name at boot,
++	 * so registering it again returns -EBUSY and poisons the whole init. */
++	if (wmt_detect_get_chip_type() != WMT_CHIP_TYPE_SOC) {
++		i_ret_tmp = mtk_wcn_hif_sdio_drv_init();
++		i_ret += i_ret_tmp;
++		WMT_DETECT_PR_DBG("HIF-SDIO driver init, i_ret:%d\n", i_ret);
++	}
+ 
+ 	/* WMT driver init */
+ 	i_ret_tmp = mtk_wcn_common_drv_init();

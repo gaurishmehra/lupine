@@ -290,3 +290,60 @@ before the WLAN adapter initialises, or avoid the test-mode path.
 
 State before that experiment: association worked on WPA2 and WPA3, handshake
 stalled at msg 3. That is still the real blocker.
+
+## SOLVED: fragment size was the whole thing
+
+Reference that cracked it: [`Sabslgs/galaxy-a31-postmarketos`](https://github.com/Sabslgs/galaxy-a31-postmarketos)
+(Samsung A31, same MT6768, pmOS/musl, kernel 4.14.186, WiFi working) and
+[`hataketsu/redmi9-lancelot-mainline`](https://github.com/hataketsu/redmi9-lancelot-mainline)
+(same SoC on mainline 6.18). Between them they list four fixes. We already had
+the low-byte mask; the other three were what we were missing.
+
+**The actual root cause** was one constant, `DEFAULT_PATCH_FRAG_SIZE` in
+`common/common_main/core/wmt_ic_soc.c`. It defaults to 1000. The firmware down-
+load then saturates the BTIF vFIFO partway through `patch_mcu`, the STP window
+never recovers, the connsys MCU gets a partial image and never starts running.
+The chip answers its chip-id register (so it looks alive) but never sends a
+single byte back over BTIF. That is why every earlier stage looked fine and the
+4-way handshake always timed out: the data path never existed.
+
+At 256 bytes the MCU drains the FIFO fast enough, the full patch lands, the chip
+runs calibration, `wmt_core_hw_check` reports `hwcode 0x6768`, and everything
+downstream works on the first try.
+
+Final set of changes that made WiFi work, in the order they matter:
+
+| # | change | where |
+|---|---|---|
+| 1 | `DEFAULT_PATCH_FRAG_SIZE` 1000 → 256 | `patches/0005-wifi-patch-frag-size-256.patch` |
+| 2 | `addRess[0] = 0` (low byte of `u4PatchAddr` is a flag) | already in `wifi/wmt_launcher.c` |
+| 3 | `WMT_IOCTL_WMT_CFG_NAME` → `"WMT_SOC.cfg"` before power-on | `wifi/wmt_launcher.c` |
+| 4 | `WMT_IOCTL_WMT_TELL_CHIPID` after the chip-id query | `wifi/wmt_launcher.c` |
+| 5 | `WMT_STAT_CMD` cleared on timeout, SDIO HIF skipped on SOC, consys pinmux called | `patches/0006..0008` |
+
+Also: copy `WMT_SOC.cfg` to `WMT.cfg` in the firmware directory, since the
+kernel's default config filename is `WMT.cfg`.
+
+### Result
+
+```
+wpa_state=COMPLETED
+Associated with b4:a7:c6:d3:b7:c3 (Gaurish5G, 5745 MHz, -44 dBm)
+WPA: Key negotiation completed [PTK=CCMP GTK=CCMP]
+udhcpc: lease of 192.168.29.149 obtained
+wlan0: tx bitrate 433.3 MBit/s
+ping 1.1.1.1: 0% packet loss, 3.6 ms
+```
+
+`ssh root@<phone-wifi-ip>` works with the USB cable unplugged.
+
+### Boot integration
+
+`wifi/patch_wifi_boot.sh` adds the bring-up to the initramfs (`init_2nd.sh`
+minboot): start `wmt-launcher`, wait for `/dev/wmtWifi`, `echo 1 > /dev/wmtWifi`,
+start `wpa_supplicant`, run `udhcpc`. Everything it needs lives on the rootfs
+and survives reboots: `/lib/firmware` blobs + `WMT.cfg`,
+`/usr/local/bin/wmt-launcher`, `/etc/wpa_supplicant/wpa_supplicant.conf`.
+
+Note the WiFi IP is DHCP and changes between boots. Pin it or read it from the
+USB side (`ssh lupine 'ip -4 addr show wlan0'`) before using the WiFi alias.

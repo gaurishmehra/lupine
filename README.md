@@ -1,8 +1,9 @@
 # lupine
 
 A Realme Narzo 20 (RMX2193, MediaTek MT6768) running Linux as a headless box.
-It answers `ssh root@172.16.42.1` over the USB cable. No display, no touchscreen,
-no WiFi. The same cable carries the network and the charger.
+It answers `ssh root@172.16.42.1` over the USB cable, and on WiFi at whatever
+address your DHCP server hands out. No display, no touchscreen. The cable also
+charges it.
 
 I had the phone in a drawer. It now boots its own kernel, mounts a
 postmarketOS rootfs, and runs sshd over the cable. Last verified 2026-11-29.
@@ -26,20 +27,32 @@ Swap:          8192           0        8192
 | Storage | 48.5 GB ext4 on eMMC, 45 GB free |
 | Kernel | 4.14.186, vendor tree, patched |
 | Userland | postmarketOS edge, musl, Alpine base |
-| Access | ssh over RNDIS, root, key auth |
+| Access | ssh over RNDIS and WiFi, root, key auth |
+| WiFi | MT6768 connsys, 2.4 and 5 GHz, WPA2-PSK and WPA3-SAE |
 
 It runs gcc 15, python 3.14, git, fish. Packages come from the Alpine and pmOS
-mirrors through the laptop's WiFi, because the phone has no network of its own.
+mirrors, either through the laptop over USB or over its own WiFi link.
 
 ## What does not work
 
 systemd. The rootfs ships it and this kernel is too old to run it. Details
 further down, because the reason decides what you can build on top.
 
-WiFi, Bluetooth, modem, audio, display, camera, sensors. `poweroff` does
-nothing since busybox is PID 1.
+Bluetooth, modem, audio, display, camera, sensors. `poweroff` does nothing
+since busybox is PID 1.
 
 Treat it as a lab appliance: a small always-on machine at the end of a cable.
+
+## WiFi
+
+The connsys block needed one kernel constant changed. `DEFAULT_PATCH_FRAG_SIZE`
+defaults to 1000 bytes; the firmware download then saturates the BTIF FIFO, the
+chip's MCU never finishes booting, and it goes silent on the command transport.
+At 256 bytes everything works: 5 GHz, WPA2 and WPA3, DHCP, 433 Mbit/s, 0% loss.
+
+The rest was userspace. MediaTek's loader is not open source, so the kernel
+hands patch requests to a daemon on `/dev/stpwmt` and waits. Full write-up,
+patches and the daemon port: [`wifi/README.md`](wifi/README.md).
 
 ## The bug that ate the night
 

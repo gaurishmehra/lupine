@@ -1,0 +1,12 @@
+--- /tmp/donor/drivers/misc/mediatek/connectivity/common/common_main/core/wmt_ctrl.c	2026-11-29 21:06:17.345381735 +0530
++++ /home/gaurish/Downloads/src/android_kernel_realme_moon/drivers/misc/mediatek/connectivity/common/common_main/core/wmt_ctrl.c	2026-11-29 21:55:34.102986667 +0530
+@@ -466,6 +466,9 @@
+ 	WMT_LOUD_FUNC("wait signal iRet:%d\n", waitRet);
+ 	if (waitRet == 0) {
+ 		WMT_ERR_FUNC("wait signal timeout\n");
++		/* Nothing clears this bit on failure, which bricks every later
++		 * command until reboot. Drop it so a retry is possible. */
++		osal_clear_bit(WMT_STAT_CMD, &pWmtDev->state);
+ 		return -2;
+ 	}
+ 

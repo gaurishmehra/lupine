@@ -243,6 +243,22 @@ int main(void)
 		ALOGE("open %s: %s", WMT_DEV, strerror(errno));
 		return 1;
 	}
+
+	/* The kernel needs the SOC cfg name (clock/BTIF, co_clock_flag=1) and an
+	 * explicit chip id before power-on, or the BTIF transport never comes up. */
+	{
+		char cfg[256];
+		memset(cfg, 0, sizeof(cfg));
+		snprintf(cfg, sizeof(cfg), "WMT_SOC.cfg");
+		if (ioctl(fd, WMT_IOCTL_WMT_CFG_NAME, cfg) < 0)
+			ALOGE("WMT_CFG_NAME: %s", strerror(errno));
+		else
+			ALOGI("WMT cfg file set: WMT_SOC.cfg");
+		if (ioctl(fd, WMT_IOCTL_WMT_TELL_CHIPID, chip) < 0)
+			ALOGE("TELL_CHIPID: %s", strerror(errno));
+		else
+			ALOGI("told kernel chip id 0x%x", chip);
+	}
 	if (ioctl(fd, WMT_IOCTL_SET_STP_MODE, HIF_CONF) < 0)
 		ALOGE("SET_STP_MODE: %s", strerror(errno));
 	ioctl(fd, WMT_IOCTL_SET_LAUNCHER_KILL, 0);

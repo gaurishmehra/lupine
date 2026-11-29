@@ -1,0 +1,11 @@
+--- /tmp/donor/drivers/misc/mediatek/connectivity/common/common_main/core/wmt_ic_soc.c	2026-11-29 21:06:17.346381765 +0530
++++ /home/gaurish/Downloads/src/android_kernel_realme_moon/drivers/misc/mediatek/connectivity/common/common_main/core/wmt_ic_soc.c	2026-11-29 22:58:57.440518071 +0530
+@@ -50,7 +50,7 @@
+ ********************************************************************************
+ */
+ 
+-#define DEFAULT_PATCH_FRAG_SIZE (1000)
++#define DEFAULT_PATCH_FRAG_SIZE (256)
+ #define WMT_PATCH_FRAG_1ST (0x1)
+ #define WMT_PATCH_FRAG_MID (0x2)
+ #define WMT_PATCH_FRAG_LAST (0x3)
