@@ -39,6 +39,10 @@ sample() {
 	mv=$(rd "$IIO/in_voltage0_BATADC_input")
 	cur=$(rd "$B/current_now")
 	[ -n "$mv" ] || return 1
+	# reject implausible readings: a channel that is not ready yet can return
+	# a temperature or zero, which would anchor the counter at 0 %
+	case "$mv" in ''|*[!0-9]*) return 1;; esac
+	[ "$mv" -ge 3000 ] && [ "$mv" -le 4700 ] || return 1
 	[ -n "$cur" ] || cur=0
 	echo "$mv $cur"
 }
@@ -72,9 +76,12 @@ step() {
 			printf "%.1f", q2 }')
 		# if the pack has been at rest for a while, ease toward OCV
 		ac=$(awk -v i="$cur" 'BEGIN{print (i<0?-i:i)}')
+		oq=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
 		if [ "$ac" -lt 40 ] 2>/dev/null; then
-			oq=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
-			q=$(awk -v q="$q" -v o="$oq" 'BEGIN{printf "%.1f", q*0.9 + o*0.1}')
+			# resting: drift slowly toward OCV, snap if wildly off
+			q=$(awk -v q="$q" -v o="$oq" 'BEGIN{
+				d = q - o; if (d < 0) d = -d;
+				if (d > 900) printf "%.1f", o; else printf "%.1f", q*0.9 + o*0.1 }')
 		fi
 	else
 		q=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
@@ -89,7 +96,12 @@ if [ "$1" = once ]; then
 	exit $?
 fi
 
-step
+i=0
+while [ $i -lt 30 ]; do
+	step && break
+	i=$((i + 1))
+	sleep 1
+done
 while :; do
 	sleep "$INTERVAL"
 	step
