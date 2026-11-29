@@ -1,0 +1,14 @@
+diff --git a/scripts/Makefile b/scripts/Makefile
+index c1d31dd3d760..19c15929f535 100644
+--- a/scripts/Makefile
++++ b/scripts/Makefile
+@@ -24,6 +24,9 @@ HOSTCFLAGS_sortextable.o = -I$(srctree)/tools/include
+ HOSTCFLAGS_asn1_compiler.o = -I$(srctree)/include
+ HOSTLOADLIBES_sign-file = -lcrypto
+ HOSTLOADLIBES_extract-cert = -lcrypto
++# OpenSSL >= 4 removed the ENGINE_* symbols; the header provides inline stubs
++HOSTCFLAGS_extract-cert.o = -DOPENSSL_ENGINE_STUBS
++HOSTCFLAGS_sign-file.o = -DOPENSSL_ENGINE_STUBS
+ 
+ always		:= $(hostprogs-y) $(hostprogs-m)
+ 

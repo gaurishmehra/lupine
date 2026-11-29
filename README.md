@@ -1,0 +1,253 @@
+# lupine
+
+A Realme Narzo 20 (RMX2193, MediaTek MT6768) running Linux as a headless box.
+It answers `ssh root@172.16.42.1` over the USB cable. No display, no touchscreen,
+no WiFi. The same cable carries the network and the charger.
+
+I had the phone in a drawer and an evening free. It now boots its own kernel,
+mounts a postmarketOS rootfs, and runs sshd. The phone part is gone.
+
+```
+root on lupine ~ ❯ uname -a
+Linux lupine 4.14.186-moonlight+ #2 SMP PREEMPT aarch64 Linux
+
+root on lupine ~ ❯ free -m
+              total        used        free
+Mem:           3713         100        3533
+Swap:          8192           0        8192
+```
+
+## The machine
+
+| | |
+|---|---|
+| SoC | MediaTek Helio G85 (MT6768): 8 cores, 2 at 2.0 GHz, 6 at 1.8 GHz |
+| RAM | 3.7 GB |
+| Storage | 48.5 GB ext4 on eMMC, 45 GB free |
+| Kernel | 4.14.186, vendor tree, patched |
+| Userland | postmarketOS edge, musl, Alpine base |
+| Access | ssh over RNDIS, root, key auth |
+
+It runs gcc 15, python 3.14, git, fish. Packages come from the Alpine and pmOS
+mirrors through the laptop's WiFi, because the phone has no network of its own.
+
+## What does not work
+
+systemd. The rootfs ships it and it cannot run here. That is a hard wall, not a
+config mistake, and I explain it below.
+
+WiFi, Bluetooth, modem, audio, display, camera, sensors. `poweroff` does
+nothing since busybox is PID 1.
+
+Treat it as a lab appliance. It is not a laptop replacement and it is not a
+phone anymore.
+
+## The bug that ate the night
+
+The kernel printed all 1948 initcalls and then stopped. Every dump ended the
+same way:
+
+```
+pmosprobe: 16000000.vcu
+[VCU] vdec_log_info ...
+[cmdq][err] cha...
+```
+
+The obvious read: the video codec driver hangs in its probe. I disabled
+`CONFIG_VIDEO_MEDIATEK_VCU` and `CONFIG_VIDEO_MEDIATEK_VCODEC`, rebuilt, flashed,
+and booted. Same stop, same last line. Each cycle pointed at a different driver.
+
+That reading was wrong.
+
+Buried thousands of lines earlier in the same dump:
+
+```
+ERROR: [ATF](6)K:[32.113214]mediatek_plat_sip_handler_kernel: unknown kernel SMC(0xc200030b)
+```
+
+That line appeared 1307 times in one boot. `0xC200030B` is
+`MTK_SIP_KERNEL_DRCC_READ`, defined in
+`drivers/misc/mediatek/base/power/drcc_v1/mt6768/inc/mtk_drcc.h`. The DRCC
+driver read a clock register through an SMC call. ATF on this phone does not
+implement that call, so it rejected it and printed a line. Something called it
+about 40 times a second, and the kernel had `CONFIG_LOG_BUF_SHIFT=19`, a 512 KB
+printk ring.
+
+The ring filled with ATF rejections within seconds. Everything after the flood
+started got dropped, which included the part where the boot actually died. The
+"last probe" I kept reading was the last line that happened to survive, not the
+last thing the kernel did.
+
+The phone also reset itself. At 32 seconds the hardware watchdog fired:
+
+```
+[RGU-ATF] Status: HW_WDT
+[ATF] cpu(0) pc:<...> lr:<...>
+```
+
+So each attempt was a fresh boot that looked identical to the last one.
+
+The fix is one early return:
+
+```c
+void mtk_drcc_log2RamConsole(void)
+{
+	unsigned int i, value[4];
+
+	/* ATF rejects MTK_SIP_KERNEL_DRCC_READ on this unit and logs a line
+	 * per call, flooding the 512 KB printk ring. */
+	return;
+	...
+}
+```
+
+The same kernel booted to userspace with that change. Everything I had
+"diagnosed" before it was noise.
+
+## Two more traps
+
+### The milestone string that does not exist
+
+Every guide says to wait for `Freeing unused kernel memory`. Search the binary
+for it and you get nothing. This vendor tree routes `free_initmem()` through
+`free_reserved_area(..., "unused")`, which prints:
+
+```
+Freeing unused memory: 1234K
+```
+
+I spent hours grepping for a string the kernel is incapable of printing. The
+kernel had reached userspace in some of those boots and I would not have
+noticed.
+
+### expdb is written later than you think
+
+On this platform LK copies the previous boot's ring into the `expdb` partition
+at power on. Dump right after flashing and you get the boot before the one you
+care about. Enter BROM and dump and you skip the preloader, so you get whatever
+was there already.
+
+Later dumps contained zero `pmosmark` lines, the marker I had added to
+`init/main.c`. Those dumps were not from my kernel at all. The ring also wraps,
+so the newest content can sit at the start of the region rather than the end.
+I burned an hour comparing byte offsets of something that never changed.
+
+The channels that did work: a live `/dev/kmsg` stream piped to the host over the
+USB link, and the initramfs POSTing its log to a small HTTP server. Both beat
+`expdb` by a wide margin.
+
+## Why there is no systemd
+
+The rootfs is the systemd flavour of postmarketOS (systemd 262). Upstream
+systemd 258 dropped cgroup v1 support and raised its kernel floor to 5.4. This
+kernel is 4.14.186.
+
+Every `switch_root` ended at 4.8 seconds with:
+
+```
+systemd[1]: Failed to determine whether /proc is a mount point: No error information
+systemd[1]: Failed to determine whether /sys is a mount point: No error information
+systemd[1]: Failed to determine whether /dev is a mount point: No error information
+systemd[1]: Freezing execution.
+```
+
+Pre-mounting proc, sys and dev into the new root changed nothing. The message
+sounds like a mount problem and is actually the syscall baseline.
+
+So there is no init system. The initramfs mounts the rootfs at `/sysroot`,
+starts the rootfs' own `sshd.pam`, and keeps busybox alive as PID 1:
+
+```
+chroot /sysroot /usr/sbin/sshd.pam -D -e >>/sysroot/var/log/sshd.log 2>&1 &
+
+while :; do
+    ip -4 addr show rndis0 | grep -q 172.16.42.1 || ifconfig rndis0 172.16.42.1
+    sleep 10
+done
+```
+
+That is a chroot with sshd, not an init system. It boots reliably and the
+services I need (sshd, swap, the network address) are handled by the loop. A
+proper fix is an OpenRC rootfs, which means reflashing userdata and regenerating
+the partition UUIDs in the DTB. I did not want to pay that tonight.
+
+## How it boots
+
+LK loads a header v2 boot image: kernel `Image.gz`, initramfs, and the vendor
+device tree wrapped in MediaTek's DTO container (magic `d7b7ab1e`, one entry at
+`0x40`). LK rejects a raw FDT and bootloops.
+
+On arm64 the kernel reads `/chosen/bootargs` from the DTB and ignores the boot
+image cmdline. The vendor DTB carries an Android cmdline, so every
+`--cmdline` value I passed with `mkbootimg` was silently dropped. The pmOS
+partition UUIDs have to live in the DTB:
+
+```
+console=tty0 vmalloc=400M firmware_class.path=/vendor/firmware loop.max_part=7 \
+bootopt=64S3,32N2,64N2 buildvariant=user \
+pmos_boot_uuid=5dba9ade-... pmos_root_uuid=350497a1-... pmos_rootfsopts=defaults
+```
+
+The initramfs then mounts `/dev/mmcblk0p45` (the userdata partition, labelled
+`pmOS_root`), mounts proc/sys/dev/run into it, and starts sshd.
+
+Two smaller obstacles in the initramfs: `e2fsck` ran on the 50 GB ext4 before
+mount and outlived the 32 second watchdog, and the busybox `switch_root` did not
+carry proc/sys/dev into the new root.
+
+## Reproduce
+
+There is no installer. The steps are:
+
+1. Extract the vendor config from the stock boot image with
+   `scripts/extract-ikconfig`, set `CONFIG_DEVTMPFS=y` and a `LOCALVERSION`,
+   disable the VCU/VCODEC/TEE/secure-memory options, apply `patches/`, build:
+
+   ```
+   make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz
+   ```
+
+2. Build a pmOS rootfs for `realme-rmx2193` with pmbootstrap and write it to
+   the userdata partition. Keep the UUIDs, they go into the DTB.
+
+3. Take the vendor DTB out of the stock boot image, fix `/chosen/bootargs`
+   (`scripts/addparam.py` wraps it back into the DTO container), and assemble:
+
+   ```
+   mkbootimg --header_version 2 --os_version 11.0.0 --os_patch_level 2022-09 \
+     --kernel out/arch/arm64/boot/Image.gz --ramdisk $CHROOT/boot/initramfs \
+     --dtb dto.dtb --pagesize 2048 --base 0 --kernel_offset 0x40080000 \
+     --ramdisk_offset 0x47c80000 --tags_offset 0x4bc80000 --dtb_offset 0x4bc80000 \
+     --cmdline "bootopt=64S3,32N2,64N2 buildvariant=user" --output boot.img
+   ```
+
+4. Flash `boot` with mtkclient in BROM mode and power on.
+
+`scripts/` also has the pieces that live on the host and the device:
+`hostup.sh` (address and NAT after a laptop reboot), `swapup` (zram plus
+swapfile), `battop` (sysfs battery view, since there is no Alpine package),
+`kmsgrecv.py` (live kernel log over the cable).
+
+## Things I would tell someone starting this
+
+Watch the kernel log live. `expdb` cost me more time than the actual bug.
+
+Do not trust the last line of a truncated log.
+
+Check whether your userspace supports your kernel before you blame the kernel.
+
+Disable a subsystem in config only after you have the log that says it is
+involved.
+
+## Rollback
+
+Android is still there. `super` was never written.
+
+```
+mtk.py w boot stock-boot.img
+mtk.py w vbmeta stock-vbmeta.img
+```
+
+## License
+
+Kernel patches: GPL-2.0, same as the tree they came from. Scripts: GPL-2.0.

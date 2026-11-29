@@ -1,0 +1,17 @@
+diff --git a/init/main.c b/init/main.c
+index 81f3355a0dbc..84d4b4973481 100755
+--- a/init/main.c
++++ b/init/main.c
+@@ -1077,9 +1077,12 @@ static int __ref kernel_init(void *unused)
+ 
+ 	kernel_init_freeable();
+ 	/* need to finish all async __init code before freeing the memory */
++	pr_info("pmosmark: before async_synchronize_full\n");
+ 	async_synchronize_full();
++	pr_info("pmosmark: after async_synchronize_full\n");
+ 	ftrace_free_init_mem();
+ 	free_initmem();
++	pr_info("pmosmark: after free_initmem, starting init\n");
+ 	mark_readonly();
+ 	system_state = SYSTEM_RUNNING;
+ 	numa_default_policy();

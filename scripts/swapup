@@ -1,0 +1,30 @@
+#!/bin/sh
+# Swap setup for lupine: 4 GiB zram (priority 100) + 4 GiB swapfile (priority 10).
+# Idempotent; safe to run on every boot and on demand.
+Z=/sys/block/zram0
+
+used() { grep -q "^$1 " /proc/swaps 2>/dev/null; }
+
+# --- zram -----------------------------------------------------------------
+if [ -e "$Z" ] && ! used /dev/zram0; then
+	cur=$(cat "$Z/disksize" 2>/dev/null || echo 0)
+	[ "$cur" = "0" ] && echo "lz4" > "$Z/comp_algorithm" 2>/dev/null
+	[ "$cur" = "0" ] && echo 4294967296 > "$Z/disksize" 2>/dev/null
+	if mkswap /dev/zram0 >/dev/null 2>&1; then
+		swapon -p 100 /dev/zram0 && echo "swap: zram0 4G prio 100"
+	fi
+fi
+
+# --- swapfile -------------------------------------------------------------
+if ! used /swapfile; then
+	if [ ! -f /swapfile ]; then
+		fallocate -l 4G /swapfile 2>/dev/null ||
+			dd if=/dev/zero of=/swapfile bs=1M count=4096 2>/dev/null
+	fi
+	chmod 600 /swapfile
+	if mkswap /swapfile >/dev/null 2>&1; then
+		swapon -p 10 /swapfile && echo "swap: /swapfile 4G prio 10"
+	fi
+fi
+
+exit 0

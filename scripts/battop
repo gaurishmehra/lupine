@@ -1,0 +1,81 @@
+#!/bin/sh
+# battop-like battery monitor for lupine (RMX2193) — sysfs only, no deps.
+# usage: battop         live view (Ctrl-C to quit)
+#        battop once    print a single frame
+#
+# units as reported by this vendor driver:
+#   voltage_now = mV, current_now = mA, temp = 0.1 °C, charge_* = mAh
+
+B=/sys/class/power_supply/battery
+CH=/sys/class/power_supply/charger
+US=/sys/class/power_supply/usb
+
+rd() { cat "$1" 2>/dev/null; }
+c()  { printf '\033[%sm' "$1"; }
+cr() { printf '\033[0m'; }
+
+frame() {
+	cap=$(rd "$B/capacity"); st=$(rd "$B/status")
+	v=$(rd "$B/voltage_now"); i=$(rd "$B/current_now")
+	t=$(rd "$B/temp"); h=$(rd "$B/health")
+	cf=$(rd "$B/charge_full"); cn=$(rd "$B/charge_now")
+	chg=$(rd "$CH/online"); usb=$(rd "$US/online")
+
+	[ -n "$cap" ] || { echo "no battery node at $B"; return 1; }
+
+	n=$((cap / 4)); fill=""; empty=""; k=0
+	while [ $k -lt 25 ]; do
+		if [ $k -lt $n ]; then fill="$fill█"; else empty="$empty░"; fi
+		k=$((k + 1))
+	done
+
+	volts=$(awk -v v="$v" 'BEGIN{printf "%.3f", v/1000}')
+	ma=$(awk -v i="$i" 'BEGIN{printf "%d", (i<0?-i:i)}')
+	watts=$(awk -v v="$v" -v i="$i" 'BEGIN{a=(i<0?-i:i); printf "%.2f", (v/1000)*(a/1000)}')
+	deg=$(awk -v t="$t" 'BEGIN{printf "%.1f", t/10}')
+	eta=$(awk -v st="$st" -v cf="$cf" -v cn="$cn" -v i="$i" 'BEGIN{
+		d = (st=="Charging") ? cf-cn : cn;
+		a = (i<0 ? -i : i);
+		if (a < 50) { print "--"; exit }
+		hrs = d/a * 60 / 60;
+		if (hrs >= 1) printf "%.1f h", hrs; else printf "%d min", hrs*60
+	}')
+
+	case "$st" in
+		Charging)    col=1\;32 ;;
+		Discharging) col=1\;33 ;;
+		*)           col=1\;36 ;;
+	esac
+	if [ "$st" = "Charging" ]; then dir="(in)";  lbl="Full in"
+	else                            dir="(out)"; lbl="Left"; fi
+
+	printf '\n'
+	printf '  '; c 1; printf 'lupine'; cr; c 2; printf ' · RMX2193 · MT6768'; cr; printf '\n\n'
+
+	printf '  '; c 1; printf '%3s%%' "$cap"; cr; printf '  '
+	c "$col"; printf '%s%s' "$fill" "$empty"; cr; printf '\n  '
+	c "$col"; printf '%s' "$st"; cr; printf '\n\n'
+
+	printf '  %-10s ' 'Voltage'; c 1; printf '%s V' "$volts"; cr; printf '\n'
+	printf '  %-10s ' 'Current'; c 1; printf '%s mA' "$ma"; cr; printf ' %s\n' "$dir"
+	printf '  %-10s ' 'Power';   c 1; printf '%s W' "$watts"; cr; printf '\n'
+	printf '  %-10s ' 'Temp';    c 1; printf '%s °C' "$deg"; cr; printf '\n'
+	printf '  %-10s ' 'Health';  c 1; printf '%s' "${h:-?}"; cr; printf '\n'
+	printf '  %-10s ' 'Charge';  c 1; printf '%s / %s mAh' "${cn:-?}" "${cf:-?}"; cr; printf '\n'
+	printf '  %-10s ' "$lbl";    c 1; printf '%s' "$eta"; cr; printf '\n'
+	printf '  %-10s charger=%s usb=%s\n' 'Input' "${chg:-?}" "${usb:-?}"
+	printf '\n'
+}
+
+if [ "$1" = once ]; then
+	frame
+	exit 0
+fi
+
+trap 'printf "\033[?25h"; exit 0' INT TERM
+printf '\033[?25l'
+while :; do
+	printf '\033[H\033[2J'
+	frame
+	sleep 1
+done

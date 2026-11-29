@@ -1,0 +1,15 @@
+diff --git a/drivers/misc/mediatek/base/power/drcc_v1/mt6768/mtk_drcc.c b/drivers/misc/mediatek/base/power/drcc_v1/mt6768/mtk_drcc.c
+index 9027bea5085a..254acb93bc1a 100644
+--- a/drivers/misc/mediatek/base/power/drcc_v1/mt6768/mtk_drcc.c
++++ b/drivers/misc/mediatek/base/power/drcc_v1/mt6768/mtk_drcc.c
+@@ -228,6 +228,10 @@ void mtk_drcc_log2RamConsole(void)
+ {
+ 	unsigned int i, value[4];
+ 
++	/* pmOS: ATF on this unit rejects MTK_SIP_KERNEL_DRCC_READ (0xc200030b)
++	 * and logs a line per call, flooding the kernel ring buffer. */
++	return;
++
+ 	value[0] = mt_secure_call_drcc(MTK_SIP_KERNEL_DRCC_READ,
+ 		DRCC_AO_REG_BASE, 0, 0, 0);
+ 
