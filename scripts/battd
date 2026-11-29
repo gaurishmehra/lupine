@@ -2,20 +2,24 @@
 # battd: coulomb-counting battery state for lupine, no Android needed.
 #
 # The vendor gauge's counters are frozen (charge_now/charge_counter never move),
-# but the current sensor is live. So integrate current over time into an mAh
-# counter, anchored to an OCV estimate when we have no state (or when the pack
-# has been resting). State lives in /var/lib/batt.state so it survives reboots.
+# but the current sensor is live. Integrate current over time into an mAh
+# counter, anchored to OCV. Two things learned the hard way:
 #
-#   battd            run in foreground (put it in the boot hook)
-#   battd once       take one sample and exit
+#   - early after boot the PMIC ADC can return a plausible but wrong voltage
+#     (we saw ~3.3 V on a full pack), so the anchor takes the highest reading
+#     over the first 15 s instead of the first one
+#   - a counter near zero on a pack above 4.0 V is nonsense; re-anchor
+#
+#   battd            run in foreground (boot hook starts it)
+#   battd once       one sample, no daemon
 
 B=/sys/class/power_supply/battery
 IIO=$(for d in /sys/bus/iio/devices/iio:device*/; do
 	[ -e "$d/in_voltage0_BATADC_input" ] && echo "$d" && break
 done)
 ST=/var/lib/batt.state
-CAP=6000          # mAh
-R_MOHM=50
+CAP=6000            # mAh
+R_MOHM=50           # pack resistance for IR compensation
 INTERVAL=10
 
 rd() { cat "$1" 2>/dev/null; }
@@ -35,21 +39,27 @@ ocv_pct() {
 	}'
 }
 
+pct_of_mv() {
+	# mv, current -> percent, with IR compensation
+	awk -v m="$1" -v i="$2" -v r="$R_MOHM" 'BEGIN{printf "%.3f", (m + i*r/1000)/1000}' |
+		{ read o; ocv_pct "$o"; }
+}
+
 sample() {
 	mv=$(rd "$IIO/in_voltage0_BATADC_input")
 	cur=$(rd "$B/current_now")
 	[ -n "$mv" ] || return 1
-	# reject implausible readings: a channel that is not ready yet can return
-	# a temperature or zero, which would anchor the counter at 0 %
 	case "$mv" in ''|*[!0-9]*) return 1;; esac
 	[ "$mv" -ge 3000 ] && [ "$mv" -le 4700 ] || return 1
 	[ -n "$cur" ] || cur=0
+	case "$cur" in ''|*[!0-9-]*) cur=0;; esac
 	echo "$mv $cur"
 }
 
 read_state() {
 	[ -f "$ST" ] || return 1
 	read q ts < "$ST" 2>/dev/null
+	case "$q" in ''|*[!0-9.]*) return 1;; esac
 	[ -n "$q" ] || return 1
 	return 0
 }
@@ -59,34 +69,52 @@ write_state() {
 	printf '%s %s\n' "$1" "$(date +%s)" > "$ST.tmp" && mv "$ST.tmp" "$ST"
 }
 
+# highest reading seen in the first 15 s: the early ones can be wrong
+anchor() {
+	best=0; bestcur=0; n=0; tries=0
+	while [ $tries -lt 30 ]; do
+		if set -- $(sample); then
+			n=$((n + 1))
+			if [ "$1" -gt "$best" ]; then best=$1; bestcur=$2; fi
+		fi
+		tries=$((tries + 1))
+		sleep 0.5
+		[ $n -ge 6 ] && [ $tries -ge 10 ] && break
+	done
+	[ "$best" -gt 0 ] || return 1
+	p=$(pct_of_mv "$best" "$bestcur")
+	write_state "$(awk -v p="$p" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')"
+}
+
 step() {
 	set -- $(sample) || return 1
 	mv=$1; cur=$2
-
-	ocv=$(awk -v m="$mv" -v i="$cur" -v r="$R_MOHM" 'BEGIN{printf "%.3f",(m+i*r/1000)/1000}')
-	pct=$(ocv_pct "$ocv")
+	pct=$(pct_of_mv "$mv" "$cur")
 
 	now=$(date +%s)
 	if read_state; then
 		dt=$((now - ts))
-		[ $dt -gt 600 ] && dt=600      # ignore long gaps (suspended/powered off)
+		[ $dt -gt 600 ] && dt=600
 		q=$(awk -v q="$q" -v i="$cur" -v dt="$dt" -v cap="$CAP" 'BEGIN{
 			q2 = q - i*dt/3600;
 			if (q2 < 0) q2 = 0; if (q2 > cap) q2 = cap;
 			printf "%.1f", q2 }')
-		# if the pack has been at rest for a while, ease toward OCV
+
 		ac=$(awk -v i="$cur" 'BEGIN{print (i<0?-i:i)}')
 		oq=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
+
+		# nonsense counter on a healthy pack -> take the voltage answer
+		if awk -v q="$q" -v mv="$mv" 'BEGIN{exit !(q < 300 && mv > 4000)}'; then
+			q="$oq"
+		fi
 		if [ "$ac" -lt 40 ] 2>/dev/null; then
-			# resting: drift slowly toward OCV, snap if wildly off
 			q=$(awk -v q="$q" -v o="$oq" 'BEGIN{
 				d = q - o; if (d < 0) d = -d;
 				if (d > 900) printf "%.1f", o; else printf "%.1f", q*0.9 + o*0.1 }')
 		fi
 	else
-		q=$(awk -v p="$pct" -v c="$CAP" 'BEGIN{printf "%.1f", p*c/100}')
+		q="$oq"
 	fi
-
 	write_state "$q"
 	return 0
 }
@@ -96,12 +124,9 @@ if [ "$1" = once ]; then
 	exit $?
 fi
 
-i=0
-while [ $i -lt 30 ]; do
-	step && break
-	i=$((i + 1))
-	sleep 1
-done
+# keep a persisted counter; only anchor when there is none (step() self-heals
+# a counter that disagrees with the pack)
+read_state || anchor
 while :; do
 	sleep "$INTERVAL"
 	step
