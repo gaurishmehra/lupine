@@ -118,7 +118,18 @@ def main():
     rx = ry = 0
     down = False
     last_vol = 0.0
+    vol_held = 0
+    vol_next = 0.0
     quit_now = False
+
+    def vol_step(code, now, delay=0.09):
+        # this keypad does not emit EV_KEY repeats, so hold is timed here
+        nonlocal last_vol, vol_next
+        if now - last_vol < 0.06:
+            return
+        last_vol = now
+        vol_next = now + delay
+        nudge_brightness(5 if code == KEY_VOLUMEUP else -5)
 
     def on_signal(*_):
         nonlocal quit_now
@@ -154,7 +165,10 @@ def main():
             frames = 0
             try:
                 while not quit_now:
-                    r, _, _ = select.select([client] + fds_in, [], [], 0.2)
+                    timeout = 0.2
+                    if vol_held:
+                        timeout = min(timeout, max(0.0, vol_next - time.monotonic()))
+                    r, _, _ = select.select([client] + fds_in, [], [], timeout)
 
                     if client in r:
                         try:
@@ -222,15 +236,22 @@ def main():
                                 if ev.code == KEY_POWER and ev.value == 0:
                                     send(client, {"t": "exit"})
                                     quit_now = True
-                                elif (ev.code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN)
-                                      and ev.value in (1, 2)):
-                                    now = time.monotonic()
-                                    if now - last_vol < 0.06:
-                                        continue
-                                    last_vol = now
-                                    nudge_brightness(5 if ev.code == KEY_VOLUMEUP else -5)
+                                elif ev.code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN):
+                                    if ev.value == 1:
+                                        vol_held = ev.code
+                                        vol_step(ev.code, time.monotonic(), 0.35)
+                                    elif ev.value == 0:
+                                        if vol_held == ev.code:
+                                            vol_held = 0
+                                    elif ev.value == 2 and ev.code == vol_held:
+                                        vol_step(ev.code, time.monotonic())
                         except (BlockingIOError, OSError):
                             pass
+
+                    if vol_held:
+                        now = time.monotonic()
+                        if now >= vol_next:
+                            vol_step(vol_held, now)
 
                     if time.monotonic() - last > 45:
                         print("idle timeout", flush=True)

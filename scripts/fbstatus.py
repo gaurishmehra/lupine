@@ -725,6 +725,8 @@ class App:
         self.last_bl_write = 0.0
         self.press_at = 0.0
         self.last_vol = 0.0
+        self.vol_held = 0
+        self.vol_next = 0.0
         self.next_minute = self._minute_edge()
         self.quit = False
         self.sig_r, self.sig_w = os.pipe()
@@ -915,14 +917,25 @@ class App:
                     self.press_at = 0.0
                     if 0 < held < 1.5:
                         self._toggle()
-            elif ev.code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN) and ev.value in (1, 2):
-                # value 2 is the kernel auto-repeat while the key is held
-                if not self.on or now - self.last_vol < 0.06:
-                    continue
-                self.last_vol = now
-                step = 5 if ev.code == KEY_VOLUMEUP else -5
-                pct = clamp(int(round(self.ui.target_bright)) + step, 1, 100)
-                self._set_bright(pct, persist=True)
+            elif ev.code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN):
+                # this keypad does not emit EV_KEY repeats, so hold is timed here
+                if ev.value == 1:
+                    self.vol_held = ev.code
+                    self._vol_step(ev.code, now, delay=0.35)
+                elif ev.value == 0:
+                    if self.vol_held == ev.code:
+                        self.vol_held = 0
+                elif ev.value == 2 and ev.code == self.vol_held:
+                    self._vol_step(ev.code, now)
+
+    def _vol_step(self, code, now, delay=0.09):
+        if not self.on or now - self.last_vol < 0.06:
+            return
+        self.last_vol = now
+        self.vol_next = now + delay
+        step = 5 if code == KEY_VOLUMEUP else -5
+        pct = clamp(int(round(self.ui.target_bright)) + step, 1, 100)
+        self._set_bright(pct, persist=True)
 
     def _toggle(self):
         if self.on:
@@ -1097,14 +1110,21 @@ class App:
         if not self.on:
             return None
         if self.mode == "logs":
-            return max(0.0, self.next_log_frame - now)
-        if self.ui.animating():
-            return now + 1.0 / 60.0
-        return max(0.0, self.next_minute - time.time())
+            base = max(0.0, self.next_log_frame - now)
+        elif self.ui.animating():
+            base = 1.0 / 60.0
+        else:
+            base = max(0.0, self.next_minute - time.time())
+        if self.vol_held:
+            base = min(base, max(0.0, self.vol_next - now))
+        return base
 
     def _maybe_draw(self):
         if not self.on:
             return
+        now = time.monotonic()
+        if self.vol_held and now >= self.vol_next:
+            self._vol_step(self.vol_held, now)
         if self.mode == "logs":
             if time.monotonic() >= self.next_log_frame:
                 self._read_kmsg()
