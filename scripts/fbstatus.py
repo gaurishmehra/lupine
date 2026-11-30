@@ -157,6 +157,7 @@ F_DATA = font("mono", 26)
 F_PCT = font("mono", 64, "medium")
 F_STATE = font("sans", 30)
 F_DETAIL = font("mono", 26)
+F_BIG = font("sans", 36, "semibold")
 F_HINT = font("sans", 24)
 F_LOGMONO = font("mono", 18)
 F_LOGHDR = font("sans", 26, "medium")
@@ -1078,6 +1079,7 @@ class App:
         except Exception:
             import traceback
             traceback.print_exc()
+            self.ui.cache.clear()
 
     def _deadline(self, now):
         if not self.on:
