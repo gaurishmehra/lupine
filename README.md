@@ -65,7 +65,7 @@ The GPU works without a ported driver. `mali_kbase` was already in the vendor
 tree and alive (r26p0, UK 11.27); what was missing was userspace, and the only
 userspace guaranteed to match that kernel ABI is the phone's own Android one.
 So `scripts/gpu/build.sh` unpacks bionic and the Mali blob out of a `super` dump
-into a 49 MB chroot, and OpenCL runs against `/dev/mali0` from inside it:
+into a 48 MB chroot, and OpenCL runs against `/dev/mali0` from inside it:
 
 ```
 root on lupine ~ ❯ /opt/android/run.sh /system/bin/cltest test

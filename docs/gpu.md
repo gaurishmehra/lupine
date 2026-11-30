@@ -50,12 +50,12 @@ mismatch is not a warning, it is `EINVAL` at `open("/dev/mali0")`.
 
 ## What the chroot contains
 
-Built from the `super` dump, 49 MB unpacked, 63 libraries:
+Built from the `super` dump, 48 MB unpacked, 63 libraries:
 
 ```
 /system/bin/linker64      bionic linker, out of com.android.runtime.apex
 /system/bin/cltest        our probe, built with the cross compiler
-/system/lib64/            46 libs: bionic (from the APEX) + Android framework
+/system/lib64/            49 libs + the ICD symlink: bionic (from the APEX) + framework
 /vendor/lib64/            14 libs: libGLES_mali.so + MTK's libged/libgpud/libgpu_aux
 /run.sh                   binds dev/proc/sys, chroots, tears down on exit
 ```
