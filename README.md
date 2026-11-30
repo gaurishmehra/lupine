@@ -30,6 +30,7 @@ Swap:          8192           0        8192
 | Access | ssh over RNDIS and WiFi, root, key auth |
 | WiFi | MT6768 connsys, 2.4 and 5 GHz, WPA2-PSK and WPA3-SAE |
 | Display | 720x1600 panel via vendor `mtkfb`, Pillow status panel, no DRM |
+| GPU | Mali-G52 MC2 running the phone's own Android userspace in a chroot: OpenCL 2.1 compute, no EGL surface, no Vulkan |
 
 It runs gcc 15, python 3.14, git, fish. Packages come from the Alpine and pmOS
 mirrors, either through the laptop over USB or over its own WiFi link.
@@ -41,6 +42,9 @@ further down, because the reason decides what you can build on top.
 
 Bluetooth, modem, audio, camera, sensors, and touch input. `poweroff` does
 nothing since busybox is PID 1.
+
+The GPU does compute but not graphics: OpenCL kernels run, and there is no EGL
+surface, no Vulkan and nothing drawn by the GPU on the panel yet.
 
 Treat it as a lab appliance: a small always-on machine at the end of a cable.
 
@@ -54,6 +58,31 @@ clock) straight to `/dev/fb0`.
 
 No DRM and no fbcon (`CONFIG_VT` is off), so there is no Wayland and no text
 console. Details and a minimal pan test in [`docs/display.md`](docs/display.md).
+
+## GPU
+
+The GPU works without a ported driver. `mali_kbase` was already in the vendor
+tree and alive (r26p0, UK 11.27); what was missing was userspace, and the only
+userspace guaranteed to match that kernel ABI is the phone's own Android one.
+So `scripts/gpu/build.sh` unpacks bionic and the Mali blob out of a `super` dump
+into a 49 MB chroot, and OpenCL runs against `/dev/mali0` from inside it:
+
+```
+root on lupine ~ ❯ /opt/android/run.sh /system/bin/cltest test
+kernel compiled
+result[0..3] = 1.0 3.0 5.0 7.0  (expect 1 3 5 7)
+OK: kernel executed on the GPU
+```
+
+Panfrost would have meant backporting modern DRM core to 4.14; the glibc DDK is
+account-gated and no public r26p0 build exists. The chroot needs no kernel change
+and is removed with `rm -rf /opt/android`.
+
+Compute only: no binder services means no gralloc and no windowed EGL surface,
+and this vendor image ships no Vulkan ICD. Four traps with the exact error each
+one produces — the APEX-resident `libc.so`, `__libc_init`'s structors pointer,
+MediaTek's loader returning `-1001`, and the system-namespace `DT_NEEDED` rule —
+are in [`docs/gpu.md`](docs/gpu.md).
 
 ## WiFi
 
@@ -259,7 +288,8 @@ The four patches:
 `scripts/` also has the pieces that live on the host and the device:
 `hostup.sh` (address and NAT after a laptop reboot), `swapup` (zram plus
 swapfile), `battop` (sysfs battery view, since there is no Alpine package),
-`kmsgrecv.py` (live kernel log over the cable).
+`kmsgrecv.py` (live kernel log over the cable), and `gpu/` (builds, installs and
+runs the Android userspace chroot that gives the phone its GPU back).
 
 ## Things I would tell someone starting this
 
