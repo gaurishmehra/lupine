@@ -23,6 +23,7 @@ usage: fbstatus        run
        fbstatus once   render one frame, then exit
 """
 import ctypes
+from collections import deque
 import fcntl
 import math
 import mmap
@@ -31,6 +32,7 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -85,9 +87,21 @@ UPTIME_RECT = (M, 750, W - M, 830)
 WIFI_RECT = (M, 890, W - M, 970)
 USB_RECT = (M, 1030, W - M, 1110)
 SLIDER_RECT = (M - 30, 1260, W - M + 30, 1440)
+LOGS_BTN = (W - M - 168, 1210, W - M + 8, 1300)
 SLIDER_Y = 1396
 SLIDER_H = 10
 KNOB_R = 17
+
+LOG_LINE_H = 26
+LOG_TOP = 96
+LOG_BOTTOM = H - 40
+LOG_LINES = (LOG_BOTTOM - LOG_TOP) // LOG_LINE_H
+LOG_SCROLL_MAX = 32
+PAPER_H = 4096
+LOG_BG = (0, 0, 0)
+LOG_DIM = (44, 105, 68)
+LOG_HEAD = (96, 190, 122)
+LOG_GREEN = (150, 245, 180)
 
 RING_SIZE = 200
 RING_STROKE = 13
@@ -144,6 +158,9 @@ F_PCT = font("mono", 64, "medium")
 F_STATE = font("sans", 30)
 F_DETAIL = font("mono", 26)
 F_HINT = font("sans", 24)
+F_LOGMONO = font("mono", 18)
+F_LOGHDR = font("sans", 26, "medium")
+F_LOGHINT = font("mono", 18)
 
 # ---------------------------------------------------------------- helpers
 
@@ -186,6 +203,31 @@ class FB:
                 off = (y0 + row) * stride + x0 * 4
                 mm[off:off + wpx * 4] = raw[row * wpx * 4:(row + 1) * wpx * 4]
         struct.pack_into("I", self.var, 20, 0)          # yoffset
+        try:
+            fcntl.ioctl(self.fd, FBIOPAN_DISPLAY, self.var)
+        except OSError:
+            pass
+
+    def blit_strip(self, img, y):
+        data = img.tobytes()
+        start = y * self.stride
+        n = min(len(data), (self.yres - y) * self.stride)
+        self.mm[start:start + n] = data[:n]
+        struct.pack_into("I", self.var, 20, 0)
+        try:
+            fcntl.ioctl(self.fd, FBIOPAN_DISPLAY, self.var)
+        except OSError:
+            pass
+
+    def clear(self):
+        self.mm[0:self.stride * self.yres] = bytes(self.stride * self.yres)
+
+    def blit_full(self, img):
+        """Full-frame blit for images already sized to xres_virtual."""
+        data = img.tobytes()
+        n = min(len(data), self.stride * self.yres)
+        self.mm[0:n] = data[:n]
+        struct.pack_into("I", self.var, 20, 0)
         try:
             fcntl.ioctl(self.fd, FBIOPAN_DISPLAY, self.var)
         except OSError:
@@ -371,6 +413,7 @@ class UI:
         self.img = self.bg.copy()
         self.damage = Damage()
 
+        self.log_img = None
         self.cache = {}
         self.disp_pct = None
         self.target_pct = None
@@ -406,6 +449,10 @@ class UI:
             d.text((M, y), label, font=F_LABEL, fill=MUTED, anchor="lm")
         for y in (720, 860, 1000, 1140):
             d.line([(M, y), (W - M, y)], fill=LINE, width=2)
+
+        d.rounded_rectangle([W - M - 150, 1228, W - M, 1284], 28,
+                            outline=LINE, width=2)
+        d.text((W - M - 75, 1256), "logs", font=F_LABEL, fill=AMBER, anchor="mm")
 
         d.text((M, 1316), "brightness", font=F_LABEL, fill=MUTED, anchor="lm")
         bg.alpha_composite(self.track, (M, SLIDER_Y - SLIDER_H // 2))
@@ -556,6 +603,72 @@ class UI:
         if rects:
             self.fb.blit(self.img, rects)
 
+    # ------------------------------------------------------------ log view
+
+    def _log_text(self, line):
+        if getattr(self, "_log_maxc", None) is None:
+            d = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+            self._log_maxc = max(8, int((W - 2 * M) // max(1.0, d.textlength("M", font=F_LOGMONO))))
+        text = line.replace("\t", " ")
+        if len(text) > self._log_maxc:
+            text = text[:self._log_maxc - 1] + "\u2026"
+        return text
+
+    def _paper_new(self):
+        self.paper = Image.new("RGBA", (self.fb.xvirt, PAPER_H), LOG_BG)
+        self.paper_y = LOG_LINE_H
+
+    def _paper_line(self, text):
+        if self.paper_y + 2 * LOG_LINE_H > PAPER_H:
+            keep = list(self.log_tail)[-LOG_LINES:]
+            self._paper_new()
+            for t in keep:
+                self._paper_line_raw(t)
+        self._paper_line_raw(text)
+
+    def _paper_line_raw(self, text):
+        ImageDraw.Draw(self.paper).text((M, self.paper_y), self._log_text(text),
+                                        font=F_LOGMONO, fill=LOG_GREEN, anchor="ls")
+        self.paper_y += LOG_LINE_H
+
+    def _log_header(self):
+        head = Image.new("RGBA", (self.fb.xvirt, LOG_TOP), LOG_BG)
+        d = ImageDraw.Draw(head)
+        d.text((M, 44), "kernel log", font=F_LOGHDR, fill=LOG_HEAD, anchor="lm")
+        d.text((W - M, 44), "tap to return", font=F_LOGHINT, fill=LOG_DIM, anchor="rm")
+        d.line([(M, 78), (W - M, 78)], fill=(22, 55, 34), width=1)
+        self.fb.blit_strip(head, 0)
+
+    def log_reset(self, lines):
+        self.fb.clear()
+        self.log_tail = list(lines)[-LOG_LINES:]
+        self._paper_new()
+        if self.log_tail:
+            for t in self.log_tail:
+                self._paper_line_raw(t)
+        else:
+            ImageDraw.Draw(self.paper).text(
+                (M, self.paper_y), "waiting for kernel messages",
+                font=F_LOGMONO, fill=LOG_DIM, anchor="ls")
+            self.paper_y += LOG_LINE_H
+        self._log_header()
+        self.log_paint()
+
+    def log_append(self, lines):
+        for t in lines:
+            self.log_tail.append(t)
+        if len(self.log_tail) > 4 * LOG_LINES:
+            self.log_tail = self.log_tail[-2 * LOG_LINES:]
+        for t in lines:
+            self._paper_line(t)
+        self.log_paint()
+
+    def log_paint(self):
+        body = LOG_BOTTOM - LOG_TOP
+        y0 = max(0, self.paper_y + LOG_LINE_H - body)
+        window = self.paper.crop((0, y0, self.fb.xvirt, y0 + body))
+        self.fb.blit_strip(window, LOG_TOP)
+
     # ------------------------------------------------------------ animation
 
     def animating(self):
@@ -593,10 +706,16 @@ class App:
         self.ui.disp_bright = self.ui.target_bright = self.bl_pct
         self.ep = select.epoll()
         self.touch = None
+        self._touch_on = False
         self.keys = None
         self.ino_fd = None
         self.net_fd = None
         self._net = None
+        self.mode = "ui"
+        self.logbuf = deque(maxlen=800)
+        self.log_pending = deque(maxlen=300)
+        self.kmsg_fd = None
+        self.next_log_frame = 0.0
         self.pos = [0, 0]
         self.dragging = False
         self.last_bl_write = 0.0
@@ -608,10 +727,14 @@ class App:
             os.set_blocking(fd, False)
         signal.set_wakeup_fd(self.sig_w)
         signal.signal(signal.SIGUSR1, lambda *a: None)
+        self._want_logs = False
+        signal.signal(signal.SIGUSR2, lambda *a: setattr(self, "_want_logs", True))
         signal.signal(signal.SIGTERM, lambda *a: self._quit())
         signal.signal(signal.SIGINT, lambda *a: self._quit())
 
         self._open_input()
+        if not self.on:
+            self._enable_touch(False)
         self._open_inotify()
         self._open_netlink()
         self.ep.register(self.sig_r, select.EPOLLIN)
@@ -643,6 +766,23 @@ class App:
                 self.ep.register(dev.fd, select.EPOLLIN)
             except OSError:
                 pass
+        self._touch_on = self.touch is not None
+
+    def _enable_touch(self, enable):
+        if not self.touch:
+            return
+        if enable and not self._touch_on:
+            try:
+                self.ep.register(self.touch.fd, select.EPOLLIN)
+            except (FileExistsError, KeyError, OSError):
+                pass
+            self._touch_on = True
+        elif not enable and self._touch_on:
+            try:
+                self.ep.unregister(self.touch.fd)
+            except (KeyError, OSError):
+                pass
+            self._touch_on = False
 
     def _open_inotify(self):
         try:
@@ -712,6 +852,10 @@ class App:
         except (BlockingIOError, OSError):
             return
         for ev in events:
+            if (self.mode == "logs" and ev.type == EV_KEY
+                    and ev.code == BTN_TOUCH and ev.value == 1):
+                self._exit_logs()
+                return
             if ev.type == EV_ABS:
                 if ev.code == ABS_MT_POSITION_X:
                     self.pos[0] = ev.value
@@ -735,6 +879,10 @@ class App:
         return int(clamp(round((x - M) * 100 / (W - 2 * M)), 1, 100))
 
     def _press(self):
+        if (LOGS_BTN[0] <= self.pos[0] <= LOGS_BTN[2]
+                and LOGS_BTN[1] <= self.pos[1] <= LOGS_BTN[3]):
+            self._enter_logs()
+            return
         if not self._in_slider():
             return
         self.dragging = True
@@ -765,22 +913,20 @@ class App:
     def _toggle(self):
         if self.on:
             self.on = False
-            if self.touch:
-                try:
-                    self.ep.unregister(self.touch.fd)
-                except KeyError:
-                    pass
+            self._enable_touch(False)
             self._fade(0)
         else:
             self.on = True
+            if self.mode == "logs":
+                self.mode = "ui"
+                self._close_kmsg()
+                self.logbuf.clear()
+                self.log_pending.clear()
             self.ui.disp_bright = self.ui.target_bright = float(self.saved_bright)
             self.model = battery()
             self._render(full=True)
+            self._enable_touch(True)
             if self.touch:
-                try:
-                    self.ep.register(self.touch.fd, select.EPOLLIN)
-                except KeyError:
-                    pass
                 try:
                     list(self.touch.read())     # drop taps queued while dark
                 except (BlockingIOError, OSError):
@@ -806,8 +952,102 @@ class App:
         if "lcd-brightness" in names and not self.dragging:
             p = self._read_bright_pct()
             if p > 0:
-                self.ui.disp_bright = self.ui.target_bright = float(p)
                 self.saved_bright = p
+                self.ui.disp_bright = self.ui.target_bright = float(p)
+                if not self.on:                 # lupine-display on
+                    self.on = True
+                    if self.mode == "logs":
+                        self.mode = "ui"
+                        self._close_kmsg()
+                        self.logbuf.clear()
+                    self.model = battery()
+                    self._render(full=True)
+                    self._enable_touch(True)
+            elif self.on:                        # lupine-display off
+                self.on = False
+                self._enable_touch(False)
+
+    def _seed_logs(self):
+        try:
+            out = subprocess.run(["dmesg"], capture_output=True, text=True,
+                                 timeout=3).stdout
+            for line in out.splitlines()[-240:]:
+                if line.strip():
+                    self.logbuf.append(line.rstrip())
+        except Exception:
+            pass
+
+    def _open_kmsg(self):
+        try:
+            fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+            os.lseek(fd, 0, os.SEEK_END)
+            self.kmsg_fd = fd
+        except OSError:
+            self.kmsg_fd = None
+
+    def _close_kmsg(self):
+        if self.kmsg_fd is None:
+            return
+        try:
+            os.close(self.kmsg_fd)
+        except OSError:
+            pass
+        self.kmsg_fd = None
+
+    def _read_kmsg(self):
+        added = False
+        total = 0
+        while self.kmsg_fd is not None:
+            try:
+                data = os.read(self.kmsg_fd, 16384)
+            except (BlockingIOError, OSError):
+                break
+            if not data:
+                break
+            total += len(data)
+            if total > 48 * 1024:
+                try:
+                    os.lseek(self.kmsg_fd, 0, os.SEEK_END)
+                except OSError:
+                    pass
+                data = data[:0] or data
+                break
+            for rec in data.split(b"\n"):
+                if not rec:
+                    continue
+                try:
+                    head, msg = rec.split(b";", 1)
+                    usec = int(head.split(b",")[2])
+                    line = "[%9.3f] %s" % (usec / 1e6,
+                                           msg.decode("utf-8", "replace"))
+                except (ValueError, IndexError):
+                    line = rec.decode("utf-8", "replace")
+                if line.strip():
+                    self.logbuf.append(line)
+                    self.log_pending.append(line)
+                    added = True
+
+    def _enter_logs(self):
+        self.mode = "logs"
+        self.logbuf.clear()
+        self.log_pending.clear()
+        self._seed_logs()
+        self._open_kmsg()
+        try:
+            self.ui.log_reset(list(self.logbuf)[-LOG_LINES:])
+            self.next_log_frame = time.monotonic() + 0.6
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _exit_logs(self):
+        self.mode = "ui"
+        self._close_kmsg()
+        self.logbuf.clear()
+        self.ui.disp_bright = self.ui.target_bright = float(
+            max(1, self._read_bright_pct() or self.saved_bright))
+        self.model = battery()
+        self._render(full=True)
 
     def _handle_netlink(self):
         try:
@@ -822,6 +1062,12 @@ class App:
                 pass
         except (BlockingIOError, OSError):
             pass
+        if self._want_logs:
+            self._want_logs = False
+            if self.mode == "logs":
+                self._exit_logs()
+            else:
+                self._enter_logs()
 
     # ------------------------------------------------------------ loop
 
@@ -833,19 +1079,38 @@ class App:
             traceback.print_exc()
 
     def _deadline(self, now):
-        if self.ui.animating():
-            return now + 1.0 / 60.0
         if not self.on:
             return None
+        if self.mode == "logs":
+            return max(0.0, self.next_log_frame - now)
+        if self.ui.animating():
+            return now + 1.0 / 60.0
         return max(0.0, self.next_minute - time.time())
 
+    def _maybe_draw(self):
+        if not self.on:
+            return
+        if self.mode == "logs":
+            if time.monotonic() >= self.next_log_frame:
+                self._read_kmsg()
+                pending = list(self.log_pending)
+                self.log_pending.clear()
+                if pending:
+                    try:
+                        self.ui.log_append(pending[-LOG_SCROLL_MAX:])
+                    except Exception:
+                        import traceback
+                        traceback.print_exc()
+                self.next_log_frame = time.monotonic() + 0.6
+            return
+        self.ui.step()
+        self._render()
+
     def _tick(self):
-        if time.time() >= self.next_minute:
+        if self.mode == "ui" and time.time() >= self.next_minute:
             self.next_minute = self._minute_edge()
             self.model = battery()
-        self.ui.step()
-        if self.on:
-            self._render()
+        self._maybe_draw()
 
     def run(self):
         if self.on:
@@ -858,11 +1123,13 @@ class App:
                 events = self.ep.poll(self._deadline(now))
             except InterruptedError:
                 events = []
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                events = []
             if not events:
                 self._tick()
                 continue
-            if self.ui.animating():
-                self.ui.step()
             for fd, _ in events:
                 if self.touch and fd == self.touch.fd:
                     self._handle_touch()
@@ -874,8 +1141,7 @@ class App:
                     self._handle_netlink()
                 elif fd == self.sig_r:
                     self._drain_signal()
-            if self.on:
-                self._render()
+            self._maybe_draw()
 
 
 def main():
