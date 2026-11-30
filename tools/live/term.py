@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 import signal
+import socket
 import struct
 import sys
 import termios
@@ -188,16 +189,33 @@ async def ws_handler(request):
     return ws
 
 
+def pick_port(start=PORT):
+    for p in range(start, start + 10):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", p))
+            return p
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise SystemExit("term: no free port in %d..%d" % (start, start + 9))
+
+
 def main():
     args = [a for a in sys.argv[1:] if a not in ("--no-rotate", "--rotate")]
     cmd = args or ["btop", "-u", "300"]
+    port = pick_port()
+    if port != PORT:
+        print("term: port %d busy, using %d" % (PORT, port), flush=True)
     app = web.Application()
     app["cmd"] = cmd
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
-    print("term: serving %s at http://127.0.0.1:%d" % (" ".join(cmd), PORT),
+    print("term: serving %s at http://127.0.0.1:%d" % (" ".join(cmd), port),
           flush=True)
-    web.run_app(app, host="127.0.0.1", port=PORT, print=None)
+    web.run_app(app, host="127.0.0.1", port=port, print=None)
 
 
 if __name__ == "__main__":

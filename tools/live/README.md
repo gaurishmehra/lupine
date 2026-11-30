@@ -67,13 +67,13 @@ needs the width:
 
 ```sh
 # laptop
-python3 tools/live/term.py btop -u 250
+python3 ~/rmx2193-pmos/tools/live/term.py btop -u 250
 
 # phone
 lupine-live &
 
 # laptop
-python3 tools/live/lupine-live.py http://127.0.0.1:7682
+python3 ~/rmx2193-pmos/tools/live/lupine-live.py http://127.0.0.1:7682
 ```
 
 Turn the phone sideways. `btop -u 250` makes it redraw four times a second;
