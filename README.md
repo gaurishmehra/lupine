@@ -30,7 +30,7 @@ Swap:          8192           0        8192
 | Access | ssh over RNDIS and WiFi, root, key auth |
 | WiFi | MT6768 connsys, 2.4 and 5 GHz, WPA2-PSK and WPA3-SAE |
 | Display | 720x1600 panel via vendor `mtkfb`, Pillow status panel, no DRM |
-| GPU | Mali-G52 MC2 running the phone's own Android userspace in a chroot: OpenCL 2.1 compute, no EGL surface, no Vulkan |
+| GPU | Mali-G52 MC2 running the phone's own Android userspace in a chroot: OpenCL 2.1 compute and GLES 3.2 pixels into `/dev/fb0`, no Vulkan |
 
 It runs gcc 15, python 3.14, git, fish. Packages come from the Alpine and pmOS
 mirrors, either through the laptop over USB or over its own WiFi link.
@@ -43,8 +43,9 @@ further down, because the reason decides what you can build on top.
 Bluetooth, modem, audio, camera, sensors, and touch input. `poweroff` does
 nothing since busybox is PID 1.
 
-The GPU does compute but not graphics: OpenCL kernels run, and there is no EGL
-surface, no Vulkan and nothing drawn by the GPU on the panel yet.
+The GPU does compute and offscreen rendering, but not Vulkan: these images ship
+no Vulkan driver (`hw/vulkan.mt6768.so` is a symlink to a library with no ICD in
+it), and there is no windowed EGL surface because there is no gralloc.
 
 Treat it as a lab appliance: a small always-on machine at the end of a cable.
 
@@ -72,17 +73,23 @@ root on lupine ~ ❯ /opt/android/run.sh /system/bin/cltest test
 kernel compiled
 result[0..3] = 1.0 3.0 5.0 7.0  (expect 1 3 5 7)
 OK: kernel executed on the GPU
+
+root on lupine ~ ❯ /opt/android/run.sh /system/bin/gltest
+GL_RENDERER Mali-G52 MC2
+GL_VERSION  OpenGL ES 3.2 v1.r26p0-01eac0.035aefc9426b37ec2259de8e3dc4e984
+shaders compiled, triangle drawn
+blitted to /dev/fb0
 ```
 
 Panfrost would have meant backporting modern DRM core to 4.14; the glibc DDK is
 account-gated and no public r26p0 build exists. The chroot needs no kernel change
 and is removed with `rm -rf /opt/android`.
 
-Compute only: no binder services means no gralloc and no windowed EGL surface,
-and this vendor image ships no Vulkan ICD. Four traps with the exact error each
-one produces — the APEX-resident `libc.so`, `__libc_init`'s structors pointer,
-MediaTek's loader returning `-1001`, and the system-namespace `DT_NEEDED` rule —
-are in [`docs/gpu.md`](docs/gpu.md).
+A pbuffer needs no gralloc, so GLES renders and the pixels go to the panel via
+`glReadPixels` and `/dev/fb0`. Four traps with the exact error each one produces —
+the APEX-resident `libc.so`, `__libc_init`'s structors pointer, MediaTek's loader
+returning `-1001`, and the system-namespace `DT_NEEDED` rule — are in
+[`docs/gpu.md`](docs/gpu.md), along with why Vulkan is a dead end here.
 
 ## WiFi
 

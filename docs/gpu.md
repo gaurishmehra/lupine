@@ -16,8 +16,10 @@ platform   ARM Platform
   driver state           gpu/cljs0/cljs1=0/0/0, frequency index=0 power(0:off, 1:0n):0
 ```
 
-Status: **compute works, rendering does not.** OpenCL kernels compile and run on
-the GPU. There is no EGL surface and no Vulkan, and nothing is on screen yet.
+Status: **compute and offscreen rendering both work.** OpenCL kernels compile and
+run, and GLES 3.2 renders into an EGL pbuffer whose pixels land on the panel via
+`/dev/fb0`. No Vulkan: this phone's images contain no Vulkan driver at all (see
+below). No windowed EGL surface either — no gralloc, no binder.
 
 ## The kernel side was never the problem
 
@@ -54,7 +56,8 @@ Built from the `super` dump, 48 MB unpacked, 63 libraries:
 
 ```
 /system/bin/linker64      bionic linker, out of com.android.runtime.apex
-/system/bin/cltest        our probe, built with the cross compiler
+/system/bin/cltest        OpenCL probe, built with the cross compiler
+/system/bin/gltest        GLES renderer: pbuffer -> glReadPixels -> /dev/fb0
 /system/lib64/            49 libs + the ICD symlink: bionic (from the APEX) + framework
 /vendor/lib64/            14 libs: libGLES_mali.so + MTK's libged/libgpud/libgpu_aux
 /run.sh                   binds dev/proc/sys, chroots, tears down on exit
@@ -132,14 +135,75 @@ ssh lupine 'sh /tmp/install.sh /tmp/android-chroot.tar.gz'   # unpacks to /opt/a
 umount /opt/android/dev /opt/android/proc /opt/android/sys; rm -rf /opt/android
 ```
 
+## Pixels: pbuffer, readback, blit
+
+`gltest` renders a full-screen triangle with a gradient shader (GLES 3.2), reads
+it back with `glReadPixels`, and copies it into `/dev/fb0` before panning.
+A pbuffer allocates its own memory inside the blob, so it needs neither gralloc
+nor a window system — the same trick that made OpenCL work applies to graphics.
+
+```
+root on lupine ~ ❯ /opt/android/run.sh /system/bin/gltest
+EGL 1.4  EGL_KHR_surfaceless_context EGL_EXT_image_dma_buf_import …
+GL_VENDOR   ARM
+GL_RENDERER Mali-G52 MC2
+GL_VERSION  OpenGL ES 3.2 v1.r26p0-01eac0.035aefc9426b37ec2259de8e3dc4e984
+shaders compiled, triangle drawn
+readback: 1100/1125 sampled bytes non-zero, corner rgba 0 0 129 255
+fb: 720x1600 virtual 736x4800 stride 2944
+blitted to /dev/fb0
+```
+
+Two things carry over from `docs/display.md`: the stride is 2944 for a 720 pixel
+line (not 2880), and nothing appears until `FBIOPAN_DISPLAY`. `yoffset` sits at
+byte 20 of `fb_var_screeninfo`; `xres_virtual` and `yres_virtual` are the first
+four `u32`s. GL reads bottom-up, so the blit flips rows.
+
+Verifying it is worth the two minutes: `dd if=/dev/fb0 bs=2944 count=1600` gives
+the visible frame (yoffset is 0), and cropping each row to 2880 bytes turns it
+into a 720x1600 RGBA image. That is how the gradient below was confirmed as
+GPU output and not a stale framebuffer.
+
+`gltest plain` blits one solid colour instead, for bring-up. After either, the
+dashboard comes back with `kill -USR1 $(pgrep -f fbstatus)`.
+
+## Vulkan: not there, and not worth chasing
+
+The vendor image has exactly one thing named vulkan:
+
+```
+/vendor/lib64/hw/vulkan.mt6768.so -> /vendor/lib64/egl/libGLES_mali.so
+```
+
+That symlink is what Android's `hw_get_module("vulkan")` would load, but
+`libGLES_mali.so` exports no Vulkan ICD entry points — no
+`vk_icdGetInstanceProcAddr`, no `vkGetInstanceProcAddr`, no `vkCreateInstance`.
+Scanning all 488 vendor libraries for those symbols finds nothing. The four `vk*`
+symbols the blob does export are swapchain helpers
+(`vkGetSwapchainGrallocUsageANDROID`, `vkAcquireImageANDROID`, …), the kind an app
+links against to talk to a driver that is not here.
+
+So this is not the OpenCL situation, where the driver was present and only the
+loader was broken. There is no driver. Getting one means finding a Mali Bifrost
+DDK build matching kbase r26p0 (UK 11.27) that includes Vulkan — a narrower
+artifact than the GLES one, and absent from both `super` partitions. Even then it
+would be Vulkan 1.1, which is below what `ggml-vulkan` assumes, and the consumer
+would have to be a bionic binary.
+
+Verdict: Vulkan buys nothing here. GLES 3.2 already draws, and OpenCL 2.1 already
+does compute with int8 dot product. The path to Vulkan is a search for a blob
+that does not appear to exist publicly, not a day of plumbing.
+
 ## What works, and what does not
 
-Works: OpenCL 2.1 compute, fp16, subgroups, int8 dot product, 3.7 GB of shared
-memory, `cl_khr_import_memory_dma_buf`/`dma_buf` for later buffer sharing.
+Works: OpenCL 2.1 compute, GLES 3.2 rendering into pbuffers, fp16, subgroups,
+int8 dot product, 3.7 GB of shared memory,
+`cl_khr_import_memory_dma_buf`/`dma_buf` for later buffer sharing.
 
 Does not work: anything needing binder services — no gralloc allocator, no
-`libui`, so no windowed EGL surface. No Vulkan ICD in this vendor image at all.
-The GPU shares DRAM with the CPU, so it does not add bandwidth, only compute.
+`libui`, so no windowed EGL surface and nothing can import an Android hardware
+buffer. No Vulkan driver exists in these images. The GPU shares DRAM with the
+CPU, so it adds compute, not bandwidth.
 
 ## Operating notes
 
@@ -155,6 +219,6 @@ The GPU shares DRAM with the CPU, so it does not add bandwidth, only compute.
 
 ## Next
 
-- pixels: GLES into a pbuffer, `glReadPixels`, blit into `/dev/fb0` (the `mtkfb`
-  path in `docs/display.md`). No gralloc needed for a pbuffer.
 - numbers: bandwidth and GFLOPs, so the tok/s question stops being an estimate.
+- a compositor-shaped thing: at 720x1600 the blit is 4.6 MB per frame, which is
+  fine at 30 fps and leaves the CPU free for everything else.

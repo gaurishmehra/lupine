@@ -57,24 +57,28 @@ mkdir -p "$TREE/system/bin"
 debugfs -R "dump /bin/linker64 $TREE/system/bin/linker64" "$WORK/apex/apex_payload.img" >/dev/null 2>&1
 chmod 755 "$TREE/system/bin/linker64"
 
-log "building cltest"
-"$CROSS" -O2 -fPIE -pie -nostdlib -nostartfiles -Wall \
-    -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -Wl,--allow-shlib-undefined \
-    -o "$WORK/cltest" "$HERE/start.S" "$HERE/cltest.c" \
-    -L"$TREE/system/lib64" -L"$TREE/vendor/lib64/egl" -L"$TREE/vendor/lib64" \
-    -l:libGLES_mali.so -l:libc.so -l:libm.so -l:libdl.so
+log "building cltest and gltest"
+for bin in cltest gltest; do
+    "$CROSS" -O2 -fPIE -pie -nostdlib -nostartfiles -Wall \
+        -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -Wl,--allow-shlib-undefined \
+        -o "$WORK/$bin" "$HERE/start.S" "$HERE/$bin.c" \
+        -L"$TREE/system/lib64" -L"$TREE/vendor/lib64/egl" -L"$TREE/vendor/lib64" \
+        -l:libGLES_mali.so -l:libc.so -l:libm.so -l:libdl.so
+done
 
 log "pruning to the DT_NEEDED closure"
 # libOpenCL.so is not needed to run cltest (it is broken, see docs/gpu.md), but
 # shipping it keeps `cltest loader` usable as the diagnostic that proves it.
-python3 "$HERE/prune.py" "$TREE" "$WORK/ship" "$WORK/cltest" libOpenCL.so
+python3 "$HERE/prune.py" "$TREE" "$WORK/ship" "$WORK/cltest" "$WORK/gltest" libOpenCL.so
 
 log "laying out the chroot"
 mkdir -p "$WORK/ship/system/bin" "$WORK/ship/dev/__properties__"
 cp "$WORK/cltest" "$WORK/ship/system/bin/cltest"
+cp "$WORK/gltest" "$WORK/ship/system/bin/gltest"
 cp "$TREE/system/bin/linker64" "$WORK/ship/system/bin/linker64"
 cp "$HERE/run.sh" "$WORK/ship/run.sh"
-chmod 755 "$WORK/ship/system/bin/cltest" "$WORK/ship/system/bin/linker64" "$WORK/ship/run.sh"
+chmod 755 "$WORK/ship/system/bin/cltest" "$WORK/ship/system/bin/gltest" \
+    "$WORK/ship/system/bin/linker64" "$WORK/ship/run.sh"
 
 # A DT_NEEDED on the main executable only searches the system namespace, and the
 # ICD lives under /vendor/lib64/egl. This symlink is load-bearing: drop it and
