@@ -1,0 +1,18 @@
+# Copy to /etc/hostapd/lupine.conf on the device and set your own passphrase.
+# ap0 is the AP vif the MT6768 gen4m firmware exposes next to wlan0, so the
+# hotspot runs at the same time as the station link (2.4 GHz AP + 5 GHz STA).
+interface=ap0
+driver=nl80211
+ctrl_interface=/var/run/hostapd
+ssid=lupine
+hw_mode=g
+channel=6
+ieee80211n=1
+ieee80211d=1
+country_code=IN
+wmm_enabled=1
+auth_algs=1
+wpa=2
+wpa_passphrase=CHANGE_ME
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP

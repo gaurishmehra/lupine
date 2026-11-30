@@ -1,0 +1,88 @@
+#!/bin/sh
+# lupine-hotspot: 2.4 GHz AP on ap0 while wlan0 stays a client on 5 GHz.
+#
+# The MT6768 gen4m firmware exposes ap0 as a separate AP vif, so station and
+# hotspot run at the same time (verified: wlan0 on 5745 MHz, AP on ch 6).
+# Clients get DHCP on 192.168.43.0/24 and NAT out through whatever uplink
+# wlan0 currently has. sshd already listens on all addresses.
+#
+# usage: lupine-hotspot start|stop|status
+
+CONF=/etc/hostapd/lupine.conf
+DNS=/etc/dnsmasq.d/lupine-ap.conf
+IF=ap0
+GW=192.168.43.1
+UP=wlan0
+
+start() {
+	i=0
+	while [ ! -e "/sys/class/net/$IF" ] && [ $i -lt 30 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ ! -e "/sys/class/net/$IF" ]; then
+		echo "$IF not present (wifi firmware not powered?)"
+		return 1
+	fi
+
+	ip addr replace "$GW/24" dev "$IF"
+
+	if [ -x /usr/sbin/hostapd ] && ! pidof hostapd >/dev/null; then
+		hostapd -B "$CONF"
+	fi
+	if [ -x /usr/sbin/dnsmasq ] && ! pidof dnsmasq >/dev/null; then
+		dnsmasq --conf-file="$DNS"
+	fi
+
+	sysctl -q -w net.ipv4.ip_forward=1
+
+	if command -v iptables-legacy >/dev/null 2>&1; then
+		iptables-legacy -t nat -C POSTROUTING -o "$UP" -j MASQUERADE 2>/dev/null ||
+			iptables-legacy -t nat -A POSTROUTING -o "$UP" -j MASQUERADE
+		iptables-legacy -C FORWARD -i "$IF" -o "$UP" -j ACCEPT 2>/dev/null ||
+			iptables-legacy -A FORWARD -i "$IF" -o "$UP" -j ACCEPT
+		iptables-legacy -C FORWARD -i "$UP" -o "$IF" \
+			-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
+			iptables-legacy -A FORWARD -i "$UP" -o "$IF" \
+			-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+	fi
+
+	sleep 1
+	if pidof hostapd >/dev/null; then
+		echo "hotspot up: $(sed -n 's/^ssid=//p' "$CONF") on $GW"
+		return 0
+	fi
+	echo "hotspot failed to start"
+	return 1
+}
+
+stop() {
+	killall hostapd 2>/dev/null
+	killall dnsmasq 2>/dev/null
+	ip addr del "$GW/24" dev "$IF" 2>/dev/null
+	if command -v iptables-legacy >/dev/null 2>&1; then
+		iptables-legacy -t nat -D POSTROUTING -o "$UP" -j MASQUERADE 2>/dev/null
+		iptables-legacy -D FORWARD -i "$IF" -o "$UP" -j ACCEPT 2>/dev/null
+		iptables-legacy -D FORWARD -i "$UP" -o "$IF" \
+			-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+	fi
+	echo "hotspot down"
+}
+
+status() {
+	echo "ssid:     $(sed -n 's/^ssid=//p' "$CONF")"
+	echo "address:  $GW"
+	echo "ap0:      $(ip -4 addr show "$IF" 2>/dev/null | awk '/inet /{print $2}')"
+	echo "uplink:   $(iw dev "$UP" link 2>/dev/null | sed -n 's/^\tSSID: //p') $(ip -4 addr show "$UP" 2>/dev/null | awk '/inet /{print $2}')"
+	echo "stations: $(iw dev "$IF" station dump 2>/dev/null | grep -c Station)"
+	if pidof hostapd >/dev/null; then echo "hostapd:  running"; else echo "hostapd:  stopped"; fi
+	if pidof dnsmasq >/dev/null; then echo "dnsmasq:  running"; else echo "dnsmasq:  stopped"; fi
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	status) status ;;
+	restart) stop; start ;;
+	*) echo "usage: lupine-hotspot start|stop|restart|status"; exit 2 ;;
+esac

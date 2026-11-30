@@ -127,6 +127,13 @@ fi
 # keep a persisted counter; only anchor when there is none (step() self-heals
 # a counter that disagrees with the pack)
 read_state || anchor
+
+# boot hook has no service manager; this is the one rootfs daemon the hook
+# starts on every boot, so the hotspot rides along with it
+if [ -x /usr/local/bin/lupine-hotspot ]; then
+	/usr/local/bin/lupine-hotspot start >/var/log/hotspot.log 2>&1
+fi
+
 while :; do
 	sleep "$INTERVAL"
 	step
