@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=720, initial-scale=1">
+<title>lupine live</title>
+<style>
+  :root {
+    --bg: #0b0b0d;
+    --ink: #ece7dd;
+    --muted: #a49c90;
+    --faint: #6b645a;
+    --amber: #e8a33d;
+    --sage: #7fa89c;
+    --line: #2c2824;
+    --surface: #14120f;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    width: 720px; height: 1600px; overflow: hidden;
+    background: var(--bg); color: var(--ink);
+    font-family: "IBM Plex Sans", "DejaVu Sans", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .blob {
+    position: absolute; width: 620px; height: 620px; border-radius: 50%;
+    filter: blur(70px); opacity: .22; pointer-events: none;
+    will-change: transform;
+  }
+  .b1 { background: radial-gradient(circle, #e8a33d, transparent 65%); top: -180px; left: -160px; animation: drift1 24s ease-in-out infinite alternate; }
+  .b2 { background: radial-gradient(circle, #7fa89c, transparent 65%); bottom: -260px; right: -200px; animation: drift2 30s ease-in-out infinite alternate; }
+  @keyframes drift1 { to { transform: translate(120px, 90px) scale(1.15); } }
+  @keyframes drift2 { to { transform: translate(-110px, -80px) scale(1.1); } }
+
+  .wrap { position: relative; padding: 44px 40px; height: 100%; display: flex; flex-direction: column; }
+
+  header { display: flex; align-items: baseline; justify-content: space-between; }
+  .brand { font-size: 40px; font-weight: 600; letter-spacing: .2px; }
+  .brand span { color: var(--amber); }
+  .clock { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; font-size: 40px; font-weight: 500; }
+  .date { font-size: 24px; color: var(--muted); text-align: right; margin-top: 2px; }
+  .rule { height: 1px; background: var(--line); margin: 28px 0 0; }
+
+  .hero { margin-top: 36px; background: var(--surface); border: 1px solid var(--line);
+          border-radius: 24px; padding: 28px 30px 22px; }
+  .hero .row { display: flex; align-items: flex-end; justify-content: space-between; }
+  .big { font-family: "IBM Plex Mono", monospace; font-size: 92px; font-weight: 500; line-height: 1; }
+  .big small { font-size: 32px; color: var(--amber); }
+  .sub { font-size: 26px; color: var(--muted); margin-top: 8px; }
+  .pill { font-family: "IBM Plex Mono", monospace; font-size: 24px; color: var(--sage);
+          border: 1px solid var(--line); border-radius: 999px; padding: 8px 18px; }
+  canvas { width: 100%; height: 190px; display: block; margin-top: 18px; }
+
+  .stats { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; margin-top: 28px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 20px; }
+  .card .k { font-size: 20px; color: var(--faint); }
+  .card .v { font-family: "IBM Plex Mono", monospace; font-size: 34px; margin-top: 6px; }
+  .bar { height: 8px; border-radius: 4px; background: #241f19; margin-top: 12px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--amber); border-radius: 4px;
+            transition: width .4s ease; }
+
+  .spacer { flex: 1; }
+
+  .pad { position: relative; height: 300px; border-radius: 28px; border: 1px solid var(--line);
+         background: radial-gradient(120% 140% at 50% 0%, #1c1813, #100e0c);
+         display: flex; flex-direction: column; align-items: center; justify-content: center;
+         gap: 10px; user-select: none; overflow: hidden; }
+  .pad::after { content: ""; position: absolute; inset: 0;
+                background: radial-gradient(circle at 50% 50%, rgba(232,163,61,.35), transparent 60%);
+                opacity: 0; transition: opacity .18s; }
+  .pad.hot::after { opacity: 1; }
+  .pad .dot { width: 84px; height: 84px; border-radius: 50%; background: var(--amber);
+              box-shadow: 0 0 0 0 rgba(232,163,61,.45); animation: pulse 2.6s infinite; }
+  @keyframes pulse { 70% { box-shadow: 0 0 0 34px rgba(232,163,61,0); } 100% { box-shadow: 0 0 0 0 rgba(232,163,61,0); } }
+  .pad .t { font-size: 28px; color: var(--muted); }
+  .pad .n { font-family: "IBM Plex Mono", monospace; font-size: 52px; color: var(--ink); position: relative; z-index: 1; }
+
+  footer { display: flex; justify-content: space-between; color: var(--faint);
+           font-size: 20px; margin-top: 22px; }
+</style>
+</head>
+<body>
+  <div class="blob b1"></div>
+  <div class="blob b2"></div>
+
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="brand">lupine<span>.</span></div>
+        <div class="date" id="date">—</div>
+      </div>
+      <div class="clock" id="clock">--:--</div>
+    </header>
+    <div class="rule"></div>
+
+    <section class="hero">
+      <div class="row">
+        <div>
+          <div class="big"><span id="pct">0</span><small>%</small></div>
+          <div class="sub" id="status">waiting for data</div>
+        </div>
+        <div class="pill" id="power">0.0 W</div>
+      </div>
+      <canvas id="wave" width="1200" height="380"></canvas>
+    </section>
+
+    <section class="stats">
+      <div class="card">
+        <div class="k">uptime</div>
+        <div class="v" id="uptime">—</div>
+        <div class="bar"><i id="b1" style="width:72%"></i></div>
+      </div>
+      <div class="card">
+        <div class="k">wifi</div>
+        <div class="v" id="rssi">—</div>
+        <div class="bar"><i id="b2" style="width:64%"></i></div>
+      </div>
+      <div class="card">
+        <div class="k">load</div>
+        <div class="v" id="load">—</div>
+        <div class="bar"><i id="b3" style="width:40%"></i></div>
+      </div>
+    </section>
+
+    <div class="spacer"></div>
+
+    <div class="pad" id="pad">
+      <div class="dot"></div>
+      <div class="n" id="taps">0</div>
+      <div class="t">touch the panel</div>
+    </div>
+
+    <footer>
+      <span>rendered on the laptop · chromium screencast</span>
+      <span id="fps">—</span>
+    </footer>
+  </div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const pad = $("pad");
+  let taps = 0;
+
+  const down = (e) => {
+    e.preventDefault();
+    taps++;
+    $("taps").textContent = taps;
+    pad.classList.add("hot");
+  };
+  const up = () => pad.classList.remove("hot");
+  pad.addEventListener("pointerdown", down);
+  pad.addEventListener("pointerup", up);
+  pad.addEventListener("pointercancel", up);
+  pad.addEventListener("pointerleave", up);
+
+  const fmt = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const day = new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "2-digit", month: "short" });
+  const tick = () => {
+    const now = new Date();
+    $("clock").textContent = fmt.format(now);
+    $("date").textContent = day.format(now);
+  };
+  tick();
+  setInterval(tick, 1000);
+
+  // values the laptop feeds in (optional): window.lupine.set({pct, watts, ...})
+  window.lupine = {
+    set(v) {
+      if (v.pct != null) $("pct").textContent = Math.round(v.pct);
+      if (v.watts != null) $("power").textContent = v.watts.toFixed(1) + " W";
+      if (v.status) $("status").textContent = v.status;
+      if (v.uptime) $("uptime").textContent = v.uptime;
+      if (v.rssi) $("rssi").textContent = v.rssi + " dBm";
+      if (v.load != null) $("load").textContent = v.load.toFixed(2);
+      if (v.bars) {
+        $("b1").style.width = v.bars[0] + "%";
+        $("b2").style.width = v.bars[1] + "%";
+        $("b3").style.width = v.bars[2] + "%";
+      }
+    }
+  };
+
+  const c = $("wave");
+  const ctx = c.getContext("2d");
+  let t = 0;
+  const draw = () => {
+    const w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+    // baseline
+    ctx.strokeStyle = "rgba(255,255,255,.06)";
+    ctx.lineWidth = 2;
+    for (let i = 0; i <= 4; i++) {
+      const y = (h / 4) * i + 1;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    // wave
+    const grad = ctx.createLinearGradient(0, 0, w, 0);
+    grad.addColorStop(0, "rgba(232,163,61,.15)");
+    grad.addColorStop(.5, "rgba(232,163,61,1)");
+    grad.addColorStop(1, "rgba(127,168,156,.9)");
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 5;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    for (let x = 0; x <= w; x += 4) {
+      const p = x / w;
+      const y = h / 2
+        + Math.sin(p * 7 + t) * h * 0.22
+        + Math.sin(p * 15 - t * 1.7) * h * 0.06
+        + Math.sin(p * 31 + t * 0.6) * h * 0.02;
+      if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    t += 0.045;
+    requestAnimationFrame(draw);
+  };
+  draw();
+
+  // fps counter for the demo
+  let frames = 0, last = performance.now();
+  const loop = () => {
+    frames++;
+    const now = performance.now();
+    if (now - last > 1000) {
+      $("fps").textContent = Math.round(frames * 1000 / (now - last)) + " fps";
+      frames = 0; last = now;
+    }
+    requestAnimationFrame(loop);
+  };
+  loop();
+})();
+</script>
+</body>
+</html>
