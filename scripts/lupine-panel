@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""lupine-panel: touch brightness control on the RMX2193 panel.
+
+Draws buttons into /dev/fb0 (mtkfb, pan to latch) and reads taps from
+/dev/input/event2 ("touchpanel", ABS_MT coords are 0-719 / 0-1599, 1:1 with
+the screen).
+
+usage: lupine-panel        run until Ctrl-C
+"""
+import fcntl, mmap, os, select, struct, subprocess, sys, time
+from PIL import Image, ImageDraw, ImageFont
+import evdev
+
+os.environ["TZ"] = "IST-5:30"
+try:
+    time.tzset()
+except Exception:
+    pass
+
+FB = "/dev/fb0"
+TOUCH = "/dev/input/event2"
+FBIOGET_VSCREENINFO = 0x4600
+FBIOPAN_DISPLAY = 0x4606
+
+W, H = 720, 1600
+BG = (10, 12, 18)
+FG = (235, 239, 247)
+DIM = (125, 135, 155)
+ACC = (120, 200, 255)
+BTN = (28, 34, 46)
+BTN_HI = (46, 60, 84)
+LINE = (52, 60, 78)
+
+FD = "/usr/share/fonts/dejavu"
+def font(n, s):
+    try:
+        return ImageFont.truetype(f"{FD}/{n}", s)
+    except OSError:
+        return ImageFont.load_default()
+
+F_T = font("DejaVuSans-Bold.ttf", 62)
+F_P = font("DejaVuSans-Bold.ttf", 200)
+F_S = font("DejaVuSans.ttf", 40)
+F_B = font("DejaVuSans-Bold.ttf", 56)
+F_SM = font("DejaVuSans.ttf", 30)
+
+BTN_MINUS = (70, 520, 330, 760)
+BTN_PLUS = (390, 520, 650, 760)
+PRESETS = [10, 30, 50, 70, 100]
+PRESET_Y = (820, 960)
+BTN_OFF = (70, 1030, 650, 1150)
+
+
+def brightness():
+    try:
+        raw = int(open("/sys/class/leds/lcd-backlight/brightness").read())
+        mx = int(open("/sys/class/leds/lcd-backlight/max_brightness").read())
+        return round(raw * 100 / mx)
+    except Exception:
+        return 0
+
+
+def set_brightness(p):
+    subprocess.run(["lupine-display", str(p)], capture_output=True, timeout=5)
+
+
+def preset_rect(i):
+    x0 = 60 + i * 124
+    return (x0, PRESET_Y[0], x0 + 108, PRESET_Y[1])
+
+
+def draw():
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+    pct = brightness()
+
+    d.text((52, 52), "brightness", font=F_T, fill=FG)
+    d.text((W - 52, 60), time.strftime("%H:%M"), font=F_SM, fill=DIM, anchor="ra")
+
+    d.text((W // 2, 300), f"{pct}", font=F_P, fill=ACC, anchor="mm")
+    d.text((W // 2, 430), "%", font=F_S, fill=DIM, anchor="mm")
+
+    for rect, label, fnt in ((BTN_MINUS, "−", F_B), (BTN_PLUS, "+", F_B)):
+        d.rounded_rectangle(rect, 28, fill=BTN, outline=LINE, width=3)
+        x = (rect[0] + rect[2]) // 2
+        y = (rect[1] + rect[3]) // 2
+        d.text((x, y), label, font=fnt, fill=FG, anchor="mm")
+
+    for i, p in enumerate(PRESETS):
+        r = preset_rect(i)
+        hot = abs(p - pct) <= 3
+        d.rounded_rectangle(r, 22, fill=BTN_HI if hot else BTN,
+                            outline=ACC if hot else LINE, width=3)
+        d.text(((r[0] + r[2]) // 2, (r[1] + r[3]) // 2), str(p),
+               font=F_S, fill=FG if hot else DIM, anchor="mm")
+
+    d.rounded_rectangle(BTN_OFF, 28, fill=BTN, outline=LINE, width=3)
+    d.text(((BTN_OFF[0] + BTN_OFF[2]) // 2, (BTN_OFF[1] + BTN_OFF[3]) // 2),
+           "screen off", font=F_S, fill=FG, anchor="mm")
+
+    d.text((52, H - 90), "tap a button · lupine-display also works over ssh",
+           font=F_SM, fill=DIM)
+    return img
+
+
+def blit(img):
+    fd = os.open(FB, os.O_RDWR)
+    var = bytearray(160)
+    fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var)
+    xvirt, yvirt = struct.unpack_from("II", var, 8)
+    stride = xvirt * 4
+    m = mmap.mmap(fd, stride * yvirt, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    raw = img.convert("RGBA").tobytes()
+    for y in range(min(H, yvirt)):
+        off = y * stride
+        m[off:off + W * 4] = raw[y * W * 4:(y + 1) * W * 4]
+    struct.pack_into("I", var, 20, 0)
+    fcntl.ioctl(fd, FBIOPAN_DISPLAY, var)
+    m.close()
+    os.close(fd)
+
+
+def inside(p, r):
+    return r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3]
+
+
+def handle(x, y):
+    pct = brightness()
+    if inside((x, y), BTN_MINUS):
+        set_brightness(max(1, pct - 10))
+    elif inside((x, y), BTN_PLUS):
+        set_brightness(min(100, pct + 10))
+    elif inside((x, y), BTN_OFF):
+        set_brightness(0)
+    else:
+        for i, p in enumerate(PRESETS):
+            if inside((x, y), preset_rect(i)):
+                set_brightness(p)
+                break
+
+
+def main():
+    dev = evdev.InputDevice(TOUCH)
+    pos = [0, 0]
+    down = False
+    blit(draw())
+    while True:
+        r, _, _ = select.select([dev.fd], [], [], 2.0)
+        if not r:
+            blit(draw())          # refresh clock/percentage
+            continue
+        for ev in dev.read():
+            if ev.type == evdev.ecodes.EV_ABS:
+                if ev.code == evdev.ecodes.ABS_MT_POSITION_X:
+                    pos[0] = ev.value
+                elif ev.code == evdev.ecodes.ABS_MT_POSITION_Y:
+                    pos[1] = ev.value
+            elif ev.type == evdev.ecodes.EV_KEY and ev.code == 330:  # BTN_TOUCH
+                if ev.value == 1:
+                    down = True
+                elif ev.value == 0 and down:
+                    down = False
+                    handle(pos[0], pos[1])
+                    blit(draw())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
