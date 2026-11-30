@@ -109,12 +109,11 @@ frame() {
 	printf '  '; c 1; printf 'lupine'; cr; c 2; printf ' · battery (PMIC ADC + OCV, ±5%%)'; cr; printf '\n\n'
 	printf '  '; c 1; printf '%3s%%' "$pct"; cr; printf '  '
 	c "$col"; printf '%s%s' "$fill" "$empty"; cr; printf '\n  '
-	c "$col"; printf '%s' "$st"; cr; printf '\n\n'
+	c "$col"; printf '%s' "$st"; cr; printf '  '
+	c 1; printf '%s W' "$watts"; cr; printf ' %s\n\n' "$dir"
 
 	printf '  %-10s ' 'Voltage'; c 1; printf '%s mV' "$mv"; cr; printf '\n'
 	printf '  %-10s ' 'OCV';     c 1; printf '%s V' "$ocv"; cr; printf '\n'
-	printf '  %-10s ' 'Current'; c 1; printf '%s mA' "$ma"; cr; printf ' %s\n' "$dir"
-	printf '  %-10s ' 'Power';   c 1; printf '%s W' "$watts"; cr; printf '\n'
 	printf '  %-10s ' 'Temp';    c 1; printf '%s °C' "$deg"; cr; printf '\n'
 	printf '  %-10s ' "$lbl";    c 1; printf '%s' "$eta"; cr; printf '\n'
 	printf '  %-10s %s\n' 'Gauge' "${gauge}% (driver broken, ignore)"

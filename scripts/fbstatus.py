@@ -277,8 +277,9 @@ def battery():
     # string alone is not reliable: it says "Not charging" while plugged and
     # capped, which is exactly when "time to full" still matters.
     charging = ma < -40 or status == "Charging"
+    watts = abs(ma) * mv / 1e6
     return {"pct": pct, "status": status, "ma": abs(ma), "mv": mv,
-            "q": q, "charging": charging}
+            "watts": watts, "q": q, "charging": charging}
 
 
 def eta(b):
@@ -522,12 +523,12 @@ class UI:
                      HERO_L, paint)
 
         def paint_right():
-            self.text((CARD[2] - 40, 300), f"{m['ma']} mA", F_DETAIL, MUTED, "rm")
-            if m["mv"]:
-                self.text((CARD[2] - 40, 344), f"{m['mv'] / 1000:.2f} V",
-                          F_DETAIL, MUTED, "rm")
+            self.text((CARD[2] - 40, 292), f"{m['watts']:.1f} W", F_BIG,
+                      AMBER if m["charging"] else MUTED, "rm")
+            self.text((CARD[2] - 40, 340), f"{m['mv'] / 1000:.2f} V",
+                      F_DETAIL, MUTED, "rm")
 
-        self.changed("readout", (m["ma"], m["mv"]), HERO_R, paint_right)
+        self.changed("readout", (round(m["watts"], 1), m["mv"]), HERO_R, paint_right)
 
     # ------------------------------------------------------------ rows
 
