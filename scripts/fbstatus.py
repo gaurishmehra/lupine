@@ -1,18 +1,40 @@
 #!/usr/bin/env python3
-"""fbstatus: status panel for lupine, with a touch brightness slider.
+"""fbstatus - event-driven dashboard for lupine (RMX2193, mtkfb).
 
-Top: name, clock, battery, time left/full, uptime, wifi/usb.
-Bottom: a slider. Drag it with a finger to set backlight brightness.
+Visual language borrowed from the outlinelite app's "Bench" system: a graphite
+plane, one amber live accent, IBM Plex Sans for words and Plex Mono for anything
+measured, hairlines instead of cards inside cards. Same rule as that app: motion
+only explains a state change, never decorates an idle screen.
 
-Draw with PIL, blit into /dev/fb0 (real stride), latch with FBIOPAN_DISPLAY.
-Touch comes from /dev/input/event2, whose ABS_MT coords are 0-719 / 0-1599,
-1:1 with the panel.
+Everything is driven by epoll. The process sleeps in epoll_wait until one of
+these actually happens:
 
-usage: fbstatus        loop
-       fbstatus once   single frame, no touch handling
+  - a touch             (/dev/input/event2)
+  - the power key       (/dev/input/event1)
+  - battery state       (inotify on /var/lib/batt.state)
+  - external brightness (inotify on /var/lib/lcd-brightness)
+  - link up/down        (netlink RTMGRP_LINK)
+  - a minute boundary   (clock / uptime)
+
+No polling, no subprocesses, no redraws while the panel is blank. Drawing is
+damage-tracked: a frame only touches the rectangles that changed.
+
+usage: fbstatus        run
+       fbstatus once   render one frame, then exit
 """
-import fcntl, mmap, os, select, struct, subprocess, sys, time
-from PIL import Image, ImageDraw, ImageFont
+import ctypes
+import fcntl
+import math
+import mmap
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 os.environ["TZ"] = "IST-5:30"
 try:
@@ -20,338 +42,856 @@ try:
 except Exception:
     pass
 
-FB = "/dev/fb0"
-TOUCH = "/dev/input/event2"
-KEYS  = "/dev/input/event1"   # mtk-kpd: power/volume
+# ---------------------------------------------------------------- paths
+
+FB_DEV = "/dev/fb0"
+TOUCH = "/dev/input/event2"      # touchpanel, ABS_MT x 0..719, y 0..1599
+KEYS = "/dev/input/event1"       # mtk-kpd, KEY_POWER
 LED = "/sys/class/leds/lcd-backlight"
+BATT = "/var/lib/batt.state"
+BRIGHT_FILE = "/var/lib/lcd-brightness"
+VAR_DIR = "/var/lib"
+CAP_MAH = 6000.0
+
 FBIOGET_VSCREENINFO = 0x4600
 FBIOPAN_DISPLAY = 0x4606
+SIOCGIFADDR = 0x8915
+
+EV_KEY, EV_ABS = 1, 3
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x35, 0x36, 0x39
+BTN_TOUCH = 0x14a
+KEY_POWER = 116
+
+IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO = 0x2, 0x8, 0x80
+
+# ---------------------------------------------------------------- geometry
+#
+# 1 dp = 2 px here: the panel is 360 dp wide, so the app's scale maps 1:1.
 
 W, H = 720, 1600
-M = 52
-BG = (10, 12, 18)
-FG = (235, 239, 247)
-DIM = (125, 135, 155)
-ACC = (120, 200, 255)
-GRN = (120, 230, 150)
-ORG = (255, 190, 100)
-RED = (255, 115, 115)
-LINE = (38, 44, 58)
-TRACK = (40, 46, 60)
+M = 40
 
-SLIDER_Y = 1400
-SLIDER_X0, SLIDER_X1 = M + 18, W - M - 18
-SLIDER_H = 26
-KNOB_R = 34
+HEADER_RECT = (M - 8, 16, W - M + 8, 124)
+CLOCK_RECT = (300, 20, W - M, 120)
+CARD = (40, 168, 680, 528)
+RING_RECT = (CARD[0] + 40, (CARD[1] + CARD[3]) // 2 - 100,
+             CARD[0] + 240, (CARD[1] + CARD[3]) // 2 + 100)
+HERO_L = (CARD[0], CARD[1], CARD[0] + 460, CARD[3])
+HERO_R = (CARD[0] + 460, CARD[1], CARD[2], CARD[3])
+TEXT_RECT = (300, CARD[1], CARD[2], CARD[3])
+ETA_RECT = (M, 610, W - M, 690)
+ETA_LABEL = (M, 610, 340, 690)
+UPTIME_RECT = (M, 750, W - M, 830)
+WIFI_RECT = (M, 890, W - M, 970)
+USB_RECT = (M, 1030, W - M, 1110)
+SLIDER_RECT = (M - 30, 1260, W - M + 30, 1440)
+SLIDER_Y = 1396
+SLIDER_H = 10
+KNOB_R = 17
 
-FD = "/usr/share/fonts/dejavu"
-def font(n, s):
-    try:
-        return ImageFont.truetype(f"{FD}/{n}", s)
-    except OSError:
-        return ImageFont.load_default()
+RING_SIZE = 200
+RING_STROKE = 13
+RING_SEGS = 8
 
-F_NAME = font("DejaVuSans-Bold.ttf", 64)
-F_CLK = font("DejaVuSansMono.ttf", 52)
-F_PCT = font("DejaVuSans-Bold.ttf", 200)
-F_LBL = font("DejaVuSans.ttf", 34)
-F_VAL = font("DejaVuSansMono.ttf", 38)
-F_BIG = font("DejaVuSans-Bold.ttf", 44)
-F_SM = font("DejaVuSans.ttf", 30)
+# ---------------------------------------------------------------- theme
+
+# The panel's fixed colour pipeline renders near-neutral darks cool, so the
+# palette is pushed visibly warm to land where #0E0D0C lands on a calibrated
+# screen. Values measured off /dev/fb0, not guessed.
+BG = (24, 20, 14)
+SURFACE = (34, 28, 20)
+INK = (238, 231, 219)
+MUTED = (172, 159, 142)
+FAINT = (114, 102, 87)
+LINE = (60, 49, 38)
+OUTLINE = (80, 66, 51)
+AMBER = (232, 163, 61)
+AMBER_DEEP = (122, 82, 8)
+SAGE = (127, 168, 156)
+RED = (224, 91, 71)
+
+FONT_DIRS = ("/usr/share/fonts/ibm-plex", "/usr/share/fonts/dejavu")
 
 
-def sh(cmd, default=""):
-    try:
-        return subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                              timeout=4).stdout.strip() or default
-    except Exception:
-        return default
+def font(name, size, weight="regular"):
+    names = {
+        "sans": {"regular": "ibm_plex_sans_regular.ttf",
+                 "medium": "ibm_plex_sans_medium.ttf",
+                 "semibold": "ibm_plex_sans_semibold.ttf"},
+        "mono": {"regular": "ibm_plex_mono_regular.ttf",
+                 "medium": "ibm_plex_mono_medium.ttf"},
+        "dejavu": {"regular": "DejaVuSans.ttf",
+                   "medium": "DejaVuSans.ttf",
+                   "semibold": "DejaVuSans-Bold.ttf"},
+        "mono-dj": {"regular": "DejaVuSansMono.ttf",
+                    "medium": "DejaVuSansMono-Bold.ttf"},
+    }[name][weight]
+    for d in FONT_DIRS:
+        try:
+            return ImageFont.truetype(f"{d}/{names}", size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+F_TITLE = font("sans", 40, "semibold")
+F_SECTION = font("sans", 30, "semibold")
+F_CLOCK = font("mono", 40, "medium")
+F_CAPTION = font("sans", 24)
+F_LABEL = font("sans", 24, "medium")
+F_DATA = font("mono", 26)
+F_PCT = font("mono", 64, "medium")
+F_STATE = font("sans", 30)
+F_DETAIL = font("mono", 26)
+F_HINT = font("sans", 24)
+
+# ---------------------------------------------------------------- helpers
 
 
 def rd(path, default=""):
     try:
-        return open(path).read().strip() or default
-    except Exception:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
         return default
 
 
-def backlight():
-    raw, mx = rd(f"{LED}/brightness", "0"), rd(f"{LED}/max_brightness", "4095")
-    try:
-        return max(0, min(100, round(int(raw) * 100 / int(mx))))
-    except Exception:
-        return 0
+def clamp(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
 
 
-def set_backlight(pct):
-    pct = max(1, min(100, pct))
-    try:
-        mx = int(rd(f"{LED}/max_brightness", "4095"))
-        raw = max(1, pct * mx // 100)
-        open(f"{LED}/brightness", "w").write(str(raw))
-        open("/var/lib/lcd-brightness", "w").write(str(pct))
-    except Exception as e:
-        print("backlight:", e, file=sys.stderr)
+# ---------------------------------------------------------------- framebuffer
 
 
-def screen_is_on():
-    return backlight() > 0
+class FB:
+    def __init__(self):
+        self.fd = os.open(FB_DEV, os.O_RDWR)
+        self.var = bytearray(160)
+        fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, self.var)
+        self.xres, self.yres, self.xvirt, self.yvirt = struct.unpack_from("IIII", self.var, 0)
+        self.stride = self.xvirt * 4
+        self.mm = mmap.mmap(self.fd, self.stride * self.yvirt,
+                            mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+
+    def blit(self, img, rects):
+        mm, stride = self.mm, self.stride
+        for x0, y0, x1, y1 in rects:
+            x0 = max(0, int(x0)); y0 = max(0, int(y0))
+            x1 = min(self.xres, int(x1)); y1 = min(self.yres, int(y1))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            wpx = x1 - x0
+            raw = img.crop((x0, y0, x1, y1)).tobytes()
+            for row in range(y1 - y0):
+                off = (y0 + row) * stride + x0 * 4
+                mm[off:off + wpx * 4] = raw[row * wpx * 4:(row + 1) * wpx * 4]
+        struct.pack_into("I", self.var, 20, 0)          # yoffset
+        try:
+            fcntl.ioctl(self.fd, FBIOPAN_DISPLAY, self.var)
+        except OSError:
+            pass
 
 
-def screen_off():
-    try:
-        open(f"{LED}/brightness", "w").write("0")
-    except Exception as e:
-        print("screen off:", e, file=sys.stderr)
+class Damage:
+    """Dirty rects, merged so a frame stays a handful of blits."""
+
+    def __init__(self):
+        self.rects = []
+
+    def add(self, r):
+        r = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+        for i, o in enumerate(self.rects):
+            if not (r[2] <= o[0] or r[0] >= o[2] or r[3] <= o[1] or r[1] >= o[3]):
+                self.rects[i] = (min(r[0], o[0]), min(r[1], o[1]),
+                                 max(r[2], o[2]), max(r[3], o[3]))
+                return
+        self.rects.append(r)
+
+    def __bool__(self):
+        return bool(self.rects)
 
 
-def screen_on():
-    try:
-        p = int(rd("/var/lib/lcd-brightness", "50") or 50)
-    except Exception:
-        p = 50
-    set_backlight(max(1, p))
+# ---------------------------------------------------------------- model
 
 
 def battery():
-    pct, q = None, None
+    q = None
     try:
-        q = float(open("/var/lib/batt.state").read().split()[0])
-        pct = max(0, min(100, round(q / 6000 * 100)))
-    except Exception:
+        q = float(open(BATT).read().split()[0])
+    except (OSError, ValueError, IndexError):
         pass
-    st = rd("/sys/class/power_supply/battery/status", "?")
+    pct = None if q is None else int(clamp(round(q / CAP_MAH * 100), 0, 100))
+    status = rd("/sys/class/power_supply/battery/status", "?")
     try:
-        ma = abs(int(rd("/sys/class/power_supply/battery/current_now", "0")))
-    except Exception:
+        ma = int(rd("/sys/class/power_supply/battery/current_now", "0"))
+    except ValueError:
         ma = 0
-    return pct, st, ma, q
+    try:
+        raw = int(rd("/sys/class/power_supply/battery/voltage_now", "0"))
+    except ValueError:
+        raw = 0
+    mv = raw // 1000 if raw > 10000 else raw
+    # MTK reports charge current as negative, discharge as positive. The status
+    # string alone is not reliable: it says "Not charging" while plugged and
+    # capped, which is exactly when "time to full" still matters.
+    charging = ma < -40 or status == "Charging"
+    return {"pct": pct, "status": status, "ma": abs(ma), "mv": mv,
+            "q": q, "charging": charging}
 
 
-def eta(pct, st, ma, q):
-    if q is None or ma < 30:
-        return "--"
-    cap = 6000.0
-    if st == "Charging":
+def eta(b):
+    pct, ma, q = b["pct"], b["ma"], b["q"]
+    if q is None or pct is None or ma < 40:
+        return None
+    if b["charging"]:
         if pct >= 100:
             return "full"
-        h, label = (cap - q) / ma, "full in "
+        h = (CAP_MAH - q) / ma
     else:
-        h, label = q / ma, ""
-    return f"{label}{h:.1f} h" if h >= 1 else f"{label}{int(h * 60)} min"
+        h = q / ma
+    return f"{h:.1f} h" if h >= 1 else f"{max(1, int(h * 60))} min"
 
 
 def uptime():
     try:
         s = float(open("/proc/uptime").read().split()[0])
-    except Exception:
+    except (OSError, ValueError, IndexError):
         return "?"
     d, s = divmod(int(s), 86400)
     h, s = divmod(s, 3600)
-    m, sec = divmod(s, 60)
-    return f"{d}d {h}h {m}m {sec}s" if d else f"{h}h {m}m {sec}s"
+    m = s // 60
+    if d:
+        return f"{d}d {h}h {m:02d}m"
+    return f"{h}h {m:02d}m" if h else f"{m}m"
 
 
-def carrier(iface):
-    return rd(f"/sys/class/net/{iface}/carrier") == "1"
+def iface_ip(iface):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        out = fcntl.ioctl(s.fileno(), SIOCGIFADDR,
+                          struct.pack("256s", iface[:15].encode()))
+        return socket.inet_ntoa(out[20:24])
+    except OSError:
+        return ""
+    finally:
+        s.close()
 
 
 def links():
-    out = []
-    wup = carrier("wlan0")
-    ip = sh("ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}'") if wup else ""
-    if wup and ip:
-        ssid = sh("iw dev wlan0 link | sed -n 's/^[[:space:]]*SSID: //p'")
-        sig = sh("iw dev wlan0 link | sed -n 's/^[[:space:]]*signal: //p'")
-        out.append(("WiFi", f"{ssid or 'up'}  {sig}".strip(), ip, True))
-    else:
-        out.append(("WiFi", "not associated" if wup else "down", "", False))
-    uup = carrier("rndis0")
-    uip = sh("ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}'") if uup else ""
-    out.append(("USB", "tether" if uup else "unplugged", uip, uup))
-    return out
+    wifi_up = rd("/sys/class/net/wlan0/carrier") == "1"
+    usb_up = rd("/sys/class/net/rndis0/carrier") == "1"
+    return {
+        "wifi_up": wifi_up,
+        "wifi_ip": iface_ip("wlan0") if wifi_up else "",
+        "usb_up": usb_up,
+        "usb_ip": iface_ip("rndis0") if usb_up else "",
+    }
 
 
-def frame():
-    img = Image.new("RGB", (W, H), BG)
-    d = ImageDraw.Draw(img)
-
-    d.text((M, M), "lupine", font=F_NAME, fill=FG)
-    d.text((W - M, M + 8), time.strftime("%H:%M"), font=F_CLK, fill=ACC, anchor="ra")
-    d.text((W - M, M + 76), time.strftime("%a %d %b"), font=F_SM, fill=DIM, anchor="ra")
-
-    pct, st, ma, q = battery()
-    y = M + 170
-    col = GRN if pct is not None and pct > 40 else ORG if pct is not None and pct > 15 else RED
-    if pct is None:
-        d.text((M, y), "--", font=F_PCT, fill=DIM)
-    else:
-        d.text((M, y), f"{pct}", font=F_PCT, fill=col)
-        pw = d.textlength(f"{pct}", font=F_PCT)
-        d.text((M + pw + 14, y + 128), "%", font=F_BIG, fill=col)
-
-    bx, by, bw, bh = M, y + 258, W - 2 * M, 40
-    d.rounded_rectangle([bx, by, bx + bw, by + bh], 20, outline=(66, 74, 94), width=3)
-    fw = int((bw - 10) * (pct or 0) / 100)
-    if fw > 6:
-        d.rounded_rectangle([bx + 5, by + 5, bx + 5 + fw, by + bh - 5], 15, fill=col)
-
-    d.text((M, by + 66), f"{st.lower()} · {ma} mA", font=F_LBL, fill=DIM)
-
-    e = eta(pct, st, ma, q)
-    label = "time to full" if st == "Charging" else "time left"
-    y = by + 150
-    d.text((M, y), label, font=F_LBL, fill=DIM)
-    d.text((W - M, y - 10), e, font=F_BIG, fill=FG, anchor="ra")
-
-    y += 110
-    d.line([(M, y), (W - M, y)], fill=LINE, width=2)
-    y += 34
-    d.text((M, y), "uptime", font=F_LBL, fill=DIM)
-    d.text((W - M, y - 6), uptime(), font=F_VAL, fill=FG, anchor="ra")
-
-    y += 120
-    d.line([(M, y - 30), (W - M, y - 30)], fill=LINE, width=2)
-    for name, detail, ip, up in links():
-        dot = GRN if up else (70, 78, 96)
-        d.ellipse([M, y + 12, M + 22, y + 34], fill=dot)
-        d.text((M + 42, y), name, font=F_BIG, fill=FG if up else DIM)
-        d.text((W - M, y + 4), ip or detail, font=F_SM, fill=FG if up else DIM, anchor="ra")
-        if up and ip:
-            d.text((M + 42, y + 52), detail, font=F_SM, fill=DIM)
-        y += 110 if (up and ip) else 78
-
-    # ---- brightness slider
-    bl = backlight()
-    d.text((M, SLIDER_Y - 116), "brightness", font=F_LBL, fill=DIM)
-    d.text((W - M, SLIDER_Y - 126), f"{bl}%", font=F_BIG, fill=FG, anchor="ra")
-
-    track = [SLIDER_X0, SLIDER_Y - SLIDER_H // 2, SLIDER_X1, SLIDER_Y + SLIDER_H // 2]
-    d.rounded_rectangle(track, SLIDER_H // 2, fill=TRACK)
-    kx = SLIDER_X0 + int((SLIDER_X1 - SLIDER_X0) * bl / 100)
-    if kx > SLIDER_X0:
-        d.rounded_rectangle([SLIDER_X0, SLIDER_Y - SLIDER_H // 2, kx, SLIDER_Y + SLIDER_H // 2],
-                            SLIDER_H // 2, fill=ACC)
-    d.ellipse([kx - KNOB_R, SLIDER_Y - KNOB_R, kx + KNOB_R, SLIDER_Y + KNOB_R],
-              fill=FG, outline=ACC, width=5)
-
-    d.text((W // 2, H - 42), "drag to set brightness", font=F_SM, fill=DIM, anchor="mm")
-    return img
+# ---------------------------------------------------------------- sprites
 
 
-def blit(img):
-    fd = os.open(FB, os.O_RDWR)
-    var = bytearray(160)
-    fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var)
-    xvirt, yvirt = struct.unpack_from("II", var, 8)
-    stride = xvirt * 4
-    m = mmap.mmap(fd, stride * yvirt, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-    raw = img.convert("RGBA").tobytes()
-    for y in range(min(H, yvirt)):
-        off = y * stride
-        m[off:off + W * 4] = raw[y * W * 4:(y + 1) * W * 4]
-    struct.pack_into("I", var, 20, 0)
-    fcntl.ioctl(fd, FBIOPAN_DISPLAY, var)
-    m.close()
-    os.close(fd)
+def _sprite(w, h, paint, ss=4):
+    im = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    paint(ImageDraw.Draw(im), ss)
+    return im.resize((w, h), Image.LANCZOS)
 
 
-def in_slider(x, y):
-    return SLIDER_X0 - KNOB_R <= x <= SLIDER_X1 + KNOB_R and abs(y - SLIDER_Y) <= 90
+def make_knob(radius):
+    pad = 10
+    size = (radius + pad) * 2
+
+    def paint(d, s):
+        c = size / 2 * s
+        d.ellipse([c - radius * s, c - radius * s + 3 * s,
+                   c + radius * s, c + radius * s + 3 * s], fill=(0, 0, 0, 70))
+        d.ellipse([c - radius * s, c - radius * s,
+                   c + radius * s, c + radius * s], fill=INK)
+    return _sprite(size, size, paint)
 
 
-def x_to_pct(x):
-    x = max(SLIDER_X0, min(SLIDER_X1, x))
-    return max(1, round((x - SLIDER_X0) * 100 / (SLIDER_X1 - SLIDER_X0)))
+def ring_image(lit, color=AMBER, size=RING_SIZE, stroke=RING_STROKE, ss=2):
+    """Eight round-capped arcs: the outlinelite dial, driven by charge."""
+    px = size * ss
+    im = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    pad = stroke * ss / 2 + 2
+    box = [pad, pad, px - pad, px - pad]
+    gap = 6.5
+    sweep = 360 / RING_SEGS - 2 * gap
+    cx = cy = px / 2
+    r = (box[2] - box[0]) / 2
+    for i in range(RING_SEGS):
+        start = -90 + i * (360 / RING_SEGS) + gap
+        fill = clamp(lit - i, 0.0, 1.0)
+        if fill <= 0:
+            color = (LINE[0], LINE[1], LINE[2], 150)
+        else:
+            color = (color[0], color[1], color[2], int(255 * (0.30 + 0.70 * fill)))
+        d.arc(box, start, start + sweep, fill=color, width=max(1, int(stroke * ss)))
+        for a in (start, start + sweep):
+            ax = cx + r * math.cos(math.radians(a))
+            ay = cy + r * math.sin(math.radians(a))
+            rr = stroke * ss / 2
+            d.ellipse([ax - rr, ay - rr, ax + rr, ay + rr], fill=color)
+    return im.resize((size, size), Image.BILINEAR)
+
+
+def make_wash(size, color, peak=0.16):
+    """Radial amber wash for the charging state, precomputed once.
+
+    PIL's radial_gradient does not reach zero at the inscribed-circle edge
+    (181 of 255) and is 255 in the corners, which would leave a visible square.
+    Normalise against the edge value so the falloff is actually radial.
+    """
+    g = Image.radial_gradient("L").resize((size, size), Image.BILINEAR)
+    a = g.point(lambda v: int(max(0.0, 1.0 - v / 181.0) * 255 * peak))
+    im = Image.new("RGBA", (size, size), color)
+    im.putalpha(a)
+    return im
+
+
+def make_track(w, h, color):
+    def paint(d, s):
+        d.rounded_rectangle([0, 0, w * s - 1, h * s - 1], (h // 2) * s, fill=color)
+    return _sprite(w, h, paint, ss=3)
+
+
+# ---------------------------------------------------------------- ui
+
+
+class UI:
+    def __init__(self, fb):
+        self.fb = fb
+        self.knob = make_knob(KNOB_R)
+        self.knob_big = make_knob(KNOB_R + 4)
+        self.track = make_track(W - 2 * M, SLIDER_H, LINE)
+        self.wash = make_wash(RING_SIZE + 40, AMBER)
+        self.bg = self._background()
+        self.img = self.bg.copy()
+        self.damage = Damage()
+
+        self.cache = {}
+        self.disp_pct = None
+        self.target_pct = None
+        self.disp_bright = 50.0
+        self.target_bright = 50.0
+        self.knob_scale = 1.0
+        self.knob_target = 1.0
+
+    # ------------------------------------------------------------ background
+
+    def _card(self):
+        w, h = CARD[2] - CARD[0], CARD[3] - CARD[1]
+        card = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(card)
+        d.rounded_rectangle([0, 0, w - 1, h - 1], 32, fill=SURFACE)
+
+        # one light source, from above, like HeroSurface
+        d = ImageDraw.Draw(card)
+        d.rounded_rectangle([1, 1, w - 2, h - 2], 31, outline=LINE, width=2)
+        return card
+
+    def _background(self):
+        bg = Image.new("RGBA", (W, H), BG)
+        bg.alpha_composite(self._card(), CARD[:2])
+        d = ImageDraw.Draw(bg)
+
+        d.line([(M, 136), (W - M, 136)], fill=LINE, width=2)
+
+        d.text((M, 578), "readout", font=F_SECTION, fill=INK, anchor="lm")
+        d.text((M, 1256), "display", font=F_SECTION, fill=INK, anchor="lm")
+
+        for y, label in ((790, "uptime"), (930, "wifi"), (1070, "usb")):
+            d.text((M, y), label, font=F_LABEL, fill=MUTED, anchor="lm")
+        for y in (720, 860, 1000, 1140):
+            d.line([(M, y), (W - M, y)], fill=LINE, width=2)
+
+        d.text((M, 1316), "brightness", font=F_LABEL, fill=MUTED, anchor="lm")
+        bg.alpha_composite(self.track, (M, SLIDER_Y - SLIDER_H // 2))
+
+        d.text((M, 1492), "drag the bar to change brightness", font=F_HINT, fill=FAINT, anchor="lm")
+        d.text((M, 1532), "a short press of power blanks the screen", font=F_HINT, fill=FAINT, anchor="lm")
+        return bg
+
+    # ------------------------------------------------------------ primitives
+
+    def restore(self, rect):
+        self.img.paste(self.bg.crop(rect), rect[:2])
+
+    def text(self, xy, s, f, fill, anchor="lm"):
+        ImageDraw.Draw(self.img).text(xy, s, font=f, fill=fill, anchor=anchor)
+
+    def changed(self, key, value, rect, paint):
+        if self.cache.get(key) == value:
+            return False
+        self.cache[key] = value
+        self.restore(rect)
+        paint()
+        self.damage.add(rect)
+        return True
+
+    # ------------------------------------------------------------ header
+
+    def header(self):
+        stamp = time.strftime("%H:%M")
+        day = time.strftime("%a %d %b")
+
+        def paint():
+            self.text((M, 52), "lupine", F_TITLE, INK, "lm")
+            self.text((W - M, 52), stamp, F_CLOCK, INK, "rm")
+            self.text((W - M, 100), day, F_CAPTION, MUTED, "rm")
+        self.changed("clock", f"{stamp} {day}", HEADER_RECT, paint)
+
+    # ------------------------------------------------------------ hero
+
+    def gauge(self, m):
+        pct = m["pct"]
+        if pct is not None and self.target_pct != float(pct):
+            self.target_pct = float(pct)
+
+        def paint():
+            if pct is None:
+                self.text((180, 348), "--", F_PCT, MUTED, "mm")
+                return
+            shown = self.disp_pct if self.disp_pct is not None else float(pct)
+            lit = shown / 100 * RING_SEGS
+            col = RED if pct <= 15 else INK
+
+            if m["charging"]:
+                self.img.alpha_composite(self.wash, (RING_RECT[0] - 20, RING_RECT[1] - 20))
+
+            ring = ring_image(lit, RED if (pct <= 15 and not m["charging"]) else AMBER)
+            self.img.alpha_composite(ring, RING_RECT[:2])
+            self.text((316, 300), f"{int(round(shown))}%", F_PCT, col, "lm")
+
+            state = "charging" if m["charging"] else "on battery"
+            if pct >= 100:
+                state = "charged"
+            self.text((316, 362), state, F_STATE,
+                      AMBER if m["charging"] else MUTED, "lm")
+
+        self.changed("gauge", (pct, int(round(self.disp_pct or 0)), m["charging"]),
+                     HERO_L, paint)
+
+        def paint_right():
+            self.text((CARD[2] - 40, 300), f"{m['ma']} mA", F_DETAIL, MUTED, "rm")
+            if m["mv"]:
+                self.text((CARD[2] - 40, 344), f"{m['mv'] / 1000:.2f} V",
+                          F_DETAIL, MUTED, "rm")
+
+        self.changed("readout", (m["ma"], m["mv"]), HERO_R, paint_right)
+
+    # ------------------------------------------------------------ rows
+
+    def rows(self, m):
+        e = eta(m)
+        label = "time to full" if m["charging"] else "time left"
+
+        def eta_paint():
+            self.text((M, 650), label, F_LABEL, MUTED, "lm")
+            self.text((W - M, 650), e or "--", F_DATA, INK, "rm")
+        self.changed("eta", (e, label), (M, 610, W - M, 690), eta_paint)
+
+        def up_paint():
+            self.text((W - M, 790), uptime(), F_DATA, INK, "rm")
+        self.changed("uptime", uptime(), (M, 750, W - M, 830), up_paint)
+
+        l = links()
+
+        def wifi_paint():
+            if l["wifi_up"] and l["wifi_ip"]:
+                self.text((W - M, 930), l["wifi_ip"], F_DATA, INK, "rm")
+            else:
+                self.text((W - M, 930), "down", F_DATA, FAINT, "rm")
+        self.changed("wifi", (l["wifi_up"], l["wifi_ip"]),
+                     (M, 890, W - M, 970), wifi_paint)
+
+        def usb_paint():
+            if l["usb_up"] and l["usb_ip"]:
+                self.text((W - M, 1070), l["usb_ip"], F_DATA, INK, "rm")
+            else:
+                self.text((W - M, 1070), "unplugged", F_DATA, FAINT, "rm")
+        self.changed("usb", (l["usb_up"], l["usb_ip"]),
+                     (M, 1030, W - M, 1110), usb_paint)
+
+    # ------------------------------------------------------------ slider
+
+    def slider(self):
+        pct = self.disp_bright
+
+        def paint():
+            x0, x1 = M, W - M
+            kx = x0 + (x1 - x0) * pct / 100
+            self.text((W - M, 1316), f"{int(round(pct))}%", F_DATA, INK, "rm")
+            if kx > x0 + 2:
+                xa, xb = x0, max(x0, min(int(kx), x1))
+                ImageDraw.Draw(self.img).rectangle(
+                    [xa, SLIDER_Y - SLIDER_H // 2, xb, SLIDER_Y + SLIDER_H // 2],
+                    fill=AMBER)
+                half = SLIDER_H // 2
+                for cx in (xa, xb):
+                    ImageDraw.Draw(self.img).ellipse(
+                        [cx - half, SLIDER_Y - half, cx + half, SLIDER_Y + half],
+                        fill=AMBER)
+            sprite = self.knob_big if self.knob_scale > 1.01 else self.knob
+            self.img.alpha_composite(sprite, (int(kx) - sprite.width // 2,
+                                              SLIDER_Y - sprite.height // 2))
+
+        self.changed("slider", (int(round(pct)), round(self.knob_scale, 2)),
+                     SLIDER_RECT, paint)
+
+    # ------------------------------------------------------------ frame
+
+    def render(self, m, full=False):
+        self.damage = Damage()
+        if full:
+            self.img = self.bg.copy()
+            self.cache.clear()
+        self.header()
+        self.gauge(m)
+        self.rows(m)
+        self.slider()
+        rects = [(0, 0, W, H)] if full else self.damage.rects
+        if rects:
+            self.fb.blit(self.img, rects)
+
+    # ------------------------------------------------------------ animation
+
+    def animating(self):
+        if self.disp_pct is not None and self.target_pct is not None:
+            if abs(self.target_pct - self.disp_pct) > 0.3:
+                return True
+        if abs(self.target_bright - self.disp_bright) > 0.3:
+            return True
+        return abs(self.knob_target - self.knob_scale) > 0.01
+
+    def step(self):
+        if self.disp_pct is None:
+            self.disp_pct = self.target_pct
+        elif self.target_pct is not None:
+            d = self.target_pct - self.disp_pct
+            self.disp_pct = self.target_pct if abs(d) <= 0.3 else self.disp_pct + d * 0.16
+        d = self.target_bright - self.disp_bright
+        self.disp_bright = self.target_bright if abs(d) <= 0.3 else self.disp_bright + d * 0.34
+        d = self.knob_target - self.knob_scale
+        self.knob_scale = self.knob_target if abs(d) <= 0.01 else self.knob_scale + d * 0.5
+
+
+# ---------------------------------------------------------------- app
+
+
+class App:
+    def __init__(self):
+        self.fb = FB()
+        self.ui = UI(self.fb)
+        self.max_bl = int(rd(f"{LED}/max_brightness", "4095") or 4095)
+        self.bl_pct = float(self._read_bright_pct())
+        self.saved_bright = max(1, int(round(self.bl_pct)))
+        self.on = self.bl_pct > 0
+        self.model = battery()
+        self.ui.disp_bright = self.ui.target_bright = self.bl_pct
+        self.ep = select.epoll()
+        self.touch = None
+        self.keys = None
+        self.ino_fd = None
+        self.net_fd = None
+        self._net = None
+        self.pos = [0, 0]
+        self.dragging = False
+        self.last_bl_write = 0.0
+        self.press_at = 0.0
+        self.next_minute = self._minute_edge()
+        self.quit = False
+        self.sig_r, self.sig_w = os.pipe()
+        for fd in (self.sig_r, self.sig_w):
+            os.set_blocking(fd, False)
+        signal.set_wakeup_fd(self.sig_w)
+        signal.signal(signal.SIGUSR1, lambda *a: None)
+        signal.signal(signal.SIGTERM, lambda *a: self._quit())
+        signal.signal(signal.SIGINT, lambda *a: self._quit())
+
+        self._open_input()
+        self._open_inotify()
+        self._open_netlink()
+        self.ep.register(self.sig_r, select.EPOLLIN)
+
+    # ------------------------------------------------------------ setup
+
+    @staticmethod
+    def _read_bright_pct():
+        try:
+            raw = int(rd(f"{LED}/brightness", "0"))
+            mx = int(rd(f"{LED}/max_brightness", "4095") or 4095)
+            return int(clamp(round(raw * 100 / mx), 0, 100))
+        except ValueError:
+            return 50
+
+    def _minute_edge(self):
+        return (int(time.time() // 60) + 1) * 60
+
+    def _open_input(self):
+        try:
+            import evdev
+        except ImportError:
+            return
+        for path, attr in ((TOUCH, "touch"), (KEYS, "keys")):
+            try:
+                dev = evdev.InputDevice(path)
+                os.set_blocking(dev.fd, False)
+                setattr(self, attr, dev)
+                self.ep.register(dev.fd, select.EPOLLIN)
+            except OSError:
+                pass
+
+    def _open_inotify(self):
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd < 0:
+                return
+            libc.inotify_add_watch(fd, VAR_DIR.encode(),
+                                   IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO)
+            self.ino_fd = fd
+            self.ep.register(fd, select.EPOLLIN)
+        except OSError:
+            self.ino_fd = None
+
+    def _open_netlink(self):
+        try:
+            s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+            s.bind((0, 1))                       # RTMGRP_LINK
+            s.setblocking(False)
+            self._net = s
+            self.net_fd = s.fileno()
+            self.ep.register(self.net_fd, select.EPOLLIN)
+        except OSError:
+            self.net_fd = None
+
+    def _quit(self):
+        self.quit = True
+
+    # ------------------------------------------------------------ backlight
+
+    def _write_bl(self, pct):
+        pct = clamp(pct, 0, 100)
+        raw = int(round(pct * self.max_bl / 100.0))
+        try:
+            with open(f"{LED}/brightness", "w") as f:
+                f.write(str(max(0, raw)))
+        except OSError:
+            pass
+        self.bl_pct = pct
+
+    def _set_bright(self, pct, persist=False):
+        pct = clamp(pct, 1, 100)
+        now = time.monotonic()
+        if now - self.last_bl_write >= 0.05:
+            self._write_bl(pct)
+            self.last_bl_write = now
+        self.ui.target_bright = float(pct)
+        if persist:
+            self.saved_bright = int(round(pct))
+            try:
+                with open(BRIGHT_FILE, "w") as f:
+                    f.write(str(self.saved_bright))
+            except OSError:
+                pass
+
+    def _fade(self, target, steps=8):
+        start = self.bl_pct
+        for i in range(1, steps + 1):
+            self._write_bl(start + (target - start) * i / steps)
+            time.sleep(0.012)
+
+    # ------------------------------------------------------------ events
+
+    def _handle_touch(self):
+        try:
+            events = list(self.touch.read())
+        except (BlockingIOError, OSError):
+            return
+        for ev in events:
+            if ev.type == EV_ABS:
+                if ev.code == ABS_MT_POSITION_X:
+                    self.pos[0] = ev.value
+                    if self.dragging:
+                        self._set_bright(self._x_to_pct(ev.value))
+                elif ev.code == ABS_MT_POSITION_Y:
+                    self.pos[1] = ev.value
+                elif ev.code == ABS_MT_TRACKING_ID and ev.value == -1 and self.dragging:
+                    self._release_drag()
+            elif ev.type == EV_KEY and ev.code == BTN_TOUCH:
+                if ev.value == 1:
+                    self._press()
+                elif ev.value == 0 and self.dragging:
+                    self._release_drag()
+
+    def _in_slider(self):
+        return (M - 30 <= self.pos[0] <= W - M + 30
+                and SLIDER_Y - 90 <= self.pos[1] <= SLIDER_Y + 90)
+
+    def _x_to_pct(self, x):
+        return int(clamp(round((x - M) * 100 / (W - 2 * M)), 1, 100))
+
+    def _press(self):
+        if not self._in_slider():
+            return
+        self.dragging = True
+        self.ui.knob_target = 1.0 + 4.0 / KNOB_R
+        self._set_bright(self._x_to_pct(self.pos[0]))
+
+    def _release_drag(self):
+        self.dragging = False
+        self.ui.knob_target = 1.0
+        self._set_bright(self.ui.target_bright, persist=True)
+
+    def _handle_keys(self, now):
+        try:
+            events = list(self.keys.read())
+        except (BlockingIOError, OSError):
+            return
+        for ev in events:
+            if ev.type != EV_KEY or ev.code != KEY_POWER:
+                continue
+            if ev.value == 1:
+                self.press_at = now
+            elif ev.value == 0 and self.press_at:
+                held = now - self.press_at
+                self.press_at = 0.0
+                if 0 < held < 1.5:
+                    self._toggle()
+
+    def _toggle(self):
+        if self.on:
+            self.on = False
+            if self.touch:
+                try:
+                    self.ep.unregister(self.touch.fd)
+                except KeyError:
+                    pass
+            self._fade(0)
+        else:
+            self.on = True
+            self.ui.disp_bright = self.ui.target_bright = float(self.saved_bright)
+            self.model = battery()
+            self._render(full=True)
+            if self.touch:
+                try:
+                    self.ep.register(self.touch.fd, select.EPOLLIN)
+                except KeyError:
+                    pass
+                try:
+                    list(self.touch.read())     # drop taps queued while dark
+                except (BlockingIOError, OSError):
+                    pass
+            self._fade(self.saved_bright)
+
+    def _handle_inotify(self):
+        names = set()
+        while True:
+            try:
+                data = os.read(self.ino_fd, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not data:
+                break
+            i = 0
+            while i + 16 <= len(data):
+                _, _, _, ln = struct.unpack_from("iIII", data, i)
+                names.add(data[i + 16:i + 16 + ln].split(b"\0")[0].decode(errors="ignore"))
+                i += 16 + ln
+        if "batt.state" in names:
+            self.model = battery()
+        if "lcd-brightness" in names and not self.dragging:
+            p = self._read_bright_pct()
+            if p > 0:
+                self.ui.disp_bright = self.ui.target_bright = float(p)
+                self.saved_bright = p
+
+    def _handle_netlink(self):
+        try:
+            while self._net.recv(4096):
+                pass
+        except (BlockingIOError, OSError):
+            pass
+
+    def _drain_signal(self):
+        try:
+            while os.read(self.sig_r, 512):
+                pass
+        except (BlockingIOError, OSError):
+            pass
+
+    # ------------------------------------------------------------ loop
+
+    def _render(self, full=False):
+        try:
+            self.ui.render(self.model, full=full)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _deadline(self, now):
+        if self.ui.animating():
+            return now + 1.0 / 60.0
+        if not self.on:
+            return None
+        return max(0.0, self.next_minute - time.time())
+
+    def _tick(self):
+        if time.time() >= self.next_minute:
+            self.next_minute = self._minute_edge()
+            self.model = battery()
+        self.ui.step()
+        if self.on:
+            self._render()
+
+    def run(self):
+        if self.on:
+            self._render(full=True)
+        else:
+            self._write_bl(0)
+        while not self.quit:
+            now = time.monotonic()
+            try:
+                events = self.ep.poll(self._deadline(now))
+            except InterruptedError:
+                events = []
+            if not events:
+                self._tick()
+                continue
+            if self.ui.animating():
+                self.ui.step()
+            for fd, _ in events:
+                if self.touch and fd == self.touch.fd:
+                    self._handle_touch()
+                elif self.keys and fd == self.keys.fd:
+                    self._handle_keys(time.monotonic())
+                elif self.ino_fd is not None and fd == self.ino_fd:
+                    self._handle_inotify()
+                elif self.net_fd is not None and fd == self.net_fd:
+                    self._handle_netlink()
+                elif fd == self.sig_r:
+                    self._drain_signal()
+            if self.on:
+                self._render()
 
 
 def main():
+    once = len(sys.argv) > 1 and sys.argv[1] == "once"
+    app = App()
+    if once:
+        app._render(full=True)
+        return
     try:
-        import evdev
-        touch = evdev.InputDevice(TOUCH)
-    except Exception as e:
-        print("no touch device:", e, file=sys.stderr)
-        touch = None
-    try:
-        import evdev as _ev
-        keys = _ev.InputDevice(KEYS)
-    except Exception as e:
-        print("no key device:", e, file=sys.stderr)
-        keys = None
-
-    dragging = False
-    pos = [0, 0]
-    last_drag = 0.0
-    power_pressed = 0.0
-    last_draw = 0.0
-    blit(frame())
-    last_draw = time.time()
-
-    while True:
-        on = screen_is_on()
-        fds = []
-        if touch and on:          # dark screen: no touch work, no CPU
-            fds.append(touch.fd)
-        if keys:
-            fds.append(keys.fd)
-        r, _, _ = select.select(fds, [], [], 2.0)
-
-        redraw = False
-        now = time.time()
-        if now - last_draw > 2.0:
-            redraw = True
-
-        if r and keys and keys.fd in r:
-            for ev in keys.read():
-                if ev.type == _ev.ecodes.EV_KEY and ev.code == _ev.ecodes.KEY_POWER:
-                    if ev.value == 1:
-                        power_pressed = now
-                    elif ev.value == 0:
-                        held = now - power_pressed
-                        # short press: toggle the panel. long press is left to
-                        # the PMIC (hardware power off).
-                        if 0 < held < 1.5:
-                            if on:
-                                screen_off()
-                            else:
-                                screen_on()
-                                try:
-                                    touch.read()   # drop events queued while dark
-                                except Exception:
-                                    pass
-                            redraw = True
-
-        if r and touch and touch.fd in r:
-            for ev in touch.read():
-                if ev.type == _ev.ecodes.EV_ABS:
-                    if ev.code == _ev.ecodes.ABS_MT_POSITION_X:
-                        pos[0] = ev.value
-                    elif ev.code == _ev.ecodes.ABS_MT_POSITION_Y:
-                        pos[1] = ev.value
-                elif ev.type == _ev.ecodes.EV_KEY and ev.code == 330:
-                    if ev.value == 1 and in_slider(pos[0], pos[1]):
-                        dragging = True
-                        set_backlight(x_to_pct(pos[0]))
-                        redraw = True
-                    elif ev.value == 0:
-                        dragging = False
-                if dragging and ev.type == _ev.ecodes.EV_ABS and ev.code == _ev.ecodes.ABS_MT_POSITION_X:
-                    if now - last_drag > 0.08:
-                        set_backlight(x_to_pct(ev.value))
-                        last_drag = now
-                        redraw = True
-
-        if redraw and on:
-            blit(frame())
-            last_draw = time.time()
+        app.run()
+    finally:
+        try:
+            signal.set_wakeup_fd(-1)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    once = len(sys.argv) > 1 and sys.argv[1] == "once"
-    if once:
-        blit(frame())
-    else:
-        try:
-            main()
-        except KeyboardInterrupt:
-            pass
+    main()
