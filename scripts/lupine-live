@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""lupine-live: show frames streamed from a laptop on the panel.
+
+The laptop renders a page with headless Chromium and sends JPEG frames over
+TCP; this daemon decodes them straight into /dev/fb0. Touch is sent back as
+JSON lines so the page can be interactive. The power key (or an "exit" line)
+ends the session and restores fbstatus.
+
+Frame header (little endian):  b"LUP1" | u16 w | u16 h | u32 fmt | u32 len
+  fmt 1 = JPEG, fmt 0 = raw RGBA (w*h*4)
+
+usage: lupine-live [port]      (default 5001)
+"""
+import fcntl
+import io
+import json
+import mmap
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+from PIL import Image, ImageOps
+
+FB_DEV = "/dev/fb0"
+TOUCH = "/dev/input/event2"
+KEYS = "/dev/input/event1"
+MAGIC = b"LUP1"
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5001
+
+FBIOGET_VSCREENINFO = 0x4600
+FBIOPAN_DISPLAY = 0x4606
+
+EV_KEY, EV_ABS = 1, 3
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x35, 0x36
+BTN_TOUCH = 0x14a
+KEY_POWER = 116
+
+
+class FB:
+    def __init__(self):
+        self.fd = os.open(FB_DEV, os.O_RDWR)
+        self.var = bytearray(160)
+        fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, self.var)
+        xres, yres, xvirt, yvirt = struct.unpack_from("IIII", self.var, 0)
+        self.stride = xvirt * 4
+        self.mm = mmap.mmap(self.fd, self.stride * yvirt,
+                            mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        self.canvas = Image.new("RGBA", (xvirt, yres), (0, 0, 0, 255))
+        self.size = (xres, yres)
+        self.yres = yres
+
+    def show(self, img):
+        if img.size != self.size:
+            img = ImageOps.contain(img.convert("RGB"), self.size)
+        self.canvas.paste(img.convert("RGBA"), (0, 0))
+        self.mm[0:self.stride * self.yres] = self.canvas.tobytes()
+        struct.pack_into("I", self.var, 20, 0)
+        try:
+            fcntl.ioctl(self.fd, FBIOPAN_DISPLAY, self.var)
+        except OSError:
+            pass
+
+
+def restore_dashboard():
+    subprocess.run(["/usr/local/bin/lupine-display", "on"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(["/usr/local/bin/fbstatus"], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def send(sock, obj):
+    try:
+        sock.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+    except OSError:
+        pass
+
+
+def main():
+    subprocess.run(["pkill", "-f", "^python3 /usr/local/bin/fbstatus"])
+    subprocess.run(["/usr/local/bin/lupine-display", "on"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.4)
+
+    fb = FB()
+
+    try:
+        import evdev
+        touch = evdev.InputDevice(TOUCH)
+        keys = evdev.InputDevice(KEYS)
+        for d in (touch, keys):
+            os.set_blocking(d.fd, False)
+        fds_in = [touch.fd, keys.fd]
+    except Exception:
+        touch = keys = None
+        fds_in = []
+
+    rx = ry = 0
+    down = False
+    quit_now = False
+
+    def on_signal(*_):
+        nonlocal quit_now
+        quit_now = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("0.0.0.0", PORT))
+    server.listen(1)
+    print("lupine-live: listening on 0.0.0.0:%d, panel %dx%d"
+          % (PORT, fb.size[0], fb.size[1]), flush=True)
+
+    gone_at = None
+    try:
+        while not quit_now:
+            server.settimeout(0.5)
+            try:
+                client, addr = server.accept()
+            except socket.timeout:
+                if gone_at and time.monotonic() - gone_at > 60:
+                    print("no client for 60s, handing the panel back", flush=True)
+                    break
+                continue
+
+            print("client %s" % (addr[0],), flush=True)
+            gone_at = None
+            client.setblocking(False)
+            buf = b""
+            last = time.monotonic()
+            frames = 0
+            try:
+                while not quit_now:
+                    r, _, _ = select.select([client] + fds_in, [], [], 0.2)
+
+                    if client in r:
+                        try:
+                            chunk = client.recv(262144)
+                        except BlockingIOError:
+                            chunk = b""
+                        if not chunk:
+                            break
+                        buf += chunk
+                        last = time.monotonic()
+
+                    frame = None
+                    while len(buf) >= 16:
+                        magic, w, h, fmt, ln = struct.unpack_from("<4sHHII", buf, 0)
+                        if magic != MAGIC or ln > 32 * 1024 * 1024:
+                            buf = b""
+                            break
+                        if len(buf) < 16 + ln:
+                            break
+                        payload = buf[16:16 + ln]
+                        buf = buf[16 + ln:]
+                        frame = (w, h, fmt, payload)
+
+                    if frame is not None:
+                        w, h, fmt, payload = frame
+                        try:
+                            if fmt == 9:
+                                quit_now = True
+                                break
+                            if fmt == 1:
+                                img = Image.open(io.BytesIO(payload))
+                                img.load()
+                            else:
+                                img = Image.frombytes("RGBA", (w, h), payload)
+                            fb.show(img)
+                            frames += 1
+                        except Exception as e:
+                            print("frame error:", e, flush=True)
+
+                    if touch is not None and touch.fd in r:
+                        try:
+                            for ev in touch.read():
+                                if ev.type == EV_ABS:
+                                    if ev.code == ABS_MT_POSITION_X:
+                                        rx = ev.value
+                                        if down:
+                                            send(client, {"t": "move", "x": rx, "y": ry})
+                                    elif ev.code == ABS_MT_POSITION_Y:
+                                        ry = ev.value
+                                elif ev.type == EV_KEY and ev.code == BTN_TOUCH:
+                                    if ev.value == 1:
+                                        down = True
+                                        send(client, {"t": "down", "x": rx, "y": ry})
+                                    elif ev.value == 0 and down:
+                                        down = False
+                                        send(client, {"t": "up", "x": rx, "y": ry})
+                        except (BlockingIOError, OSError):
+                            pass
+
+                    if keys is not None and keys.fd in r:
+                        try:
+                            for ev in keys.read():
+                                if (ev.type == EV_KEY and ev.code == KEY_POWER
+                                        and ev.value == 0):
+                                    send(client, {"t": "exit"})
+                                    quit_now = True
+                        except (BlockingIOError, OSError):
+                            pass
+
+                    if time.monotonic() - last > 45:
+                        print("idle timeout", flush=True)
+                        break
+            finally:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+
+            if not quit_now:
+                print("client gone after %d frames" % frames, flush=True)
+                gone_at = time.monotonic()
+    finally:
+        restore_dashboard()
+
+
+if __name__ == "__main__":
+    main()
