@@ -63,6 +63,8 @@ EV_KEY, EV_ABS = 1, 3
 ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x35, 0x36, 0x39
 BTN_TOUCH = 0x14a
 KEY_POWER = 116
+KEY_VOLUMEUP = 115
+KEY_VOLUMEDOWN = 114
 
 IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO = 0x2, 0x8, 0x80
 
@@ -459,7 +461,7 @@ class UI:
         d.text((M, 1316), "brightness", font=F_LABEL, fill=MUTED, anchor="lm")
         bg.alpha_composite(self.track, (M, SLIDER_Y - SLIDER_H // 2))
 
-        d.text((M, 1492), "drag the bar to change brightness", font=F_HINT, fill=FAINT, anchor="lm")
+        d.text((M, 1492), "drag the bar or use vol +/- for brightness", font=F_HINT, fill=FAINT, anchor="lm")
         d.text((M, 1532), "a short press of power blanks the screen", font=F_HINT, fill=FAINT, anchor="lm")
         return bg
 
@@ -722,6 +724,7 @@ class App:
         self.dragging = False
         self.last_bl_write = 0.0
         self.press_at = 0.0
+        self.last_vol = 0.0
         self.next_minute = self._minute_edge()
         self.quit = False
         self.sig_r, self.sig_w = os.pipe()
@@ -902,15 +905,24 @@ class App:
         except (BlockingIOError, OSError):
             return
         for ev in events:
-            if ev.type != EV_KEY or ev.code != KEY_POWER:
+            if ev.type != EV_KEY:
                 continue
-            if ev.value == 1:
-                self.press_at = now
-            elif ev.value == 0 and self.press_at:
-                held = now - self.press_at
-                self.press_at = 0.0
-                if 0 < held < 1.5:
-                    self._toggle()
+            if ev.code == KEY_POWER:
+                if ev.value == 1:
+                    self.press_at = now
+                elif ev.value == 0 and self.press_at:
+                    held = now - self.press_at
+                    self.press_at = 0.0
+                    if 0 < held < 1.5:
+                        self._toggle()
+            elif ev.code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN) and ev.value in (1, 2):
+                # value 2 is the kernel auto-repeat while the key is held
+                if not self.on or now - self.last_vol < 0.06:
+                    continue
+                self.last_vol = now
+                step = 5 if ev.code == KEY_VOLUMEUP else -5
+                pct = clamp(int(round(self.ui.target_bright)) + step, 1, 100)
+                self._set_bright(pct, persist=True)
 
     def _toggle(self):
         if self.on:

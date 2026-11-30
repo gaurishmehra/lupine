@@ -39,6 +39,9 @@ EV_KEY, EV_ABS = 1, 3
 ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x35, 0x36
 BTN_TOUCH = 0x14a
 KEY_POWER = 116
+KEY_VOLUMEUP = 115
+KEY_VOLUMEDOWN = 114
+LED = "/sys/class/leds/lcd-backlight"
 
 
 class FB:
@@ -64,6 +67,19 @@ class FB:
             fcntl.ioctl(self.fd, FBIOPAN_DISPLAY, self.var)
         except OSError:
             pass
+
+
+def nudge_brightness(delta):
+    try:
+        mx = int(open(LED + "/max_brightness").read())
+        raw = int(open(LED + "/brightness").read())
+        pct = max(1, min(100, round(raw * 100 / mx) + delta))
+        with open(LED + "/brightness", "w") as f:
+            f.write(str(int(pct * mx / 100)))
+        with open("/var/lib/lcd-brightness", "w") as f:
+            f.write(str(pct))
+    except (OSError, ValueError):
+        pass
 
 
 def restore_dashboard():
@@ -101,6 +117,7 @@ def main():
 
     rx = ry = 0
     down = False
+    last_vol = 0.0
     quit_now = False
 
     def on_signal(*_):
@@ -200,10 +217,18 @@ def main():
                     if keys is not None and keys.fd in r:
                         try:
                             for ev in keys.read():
-                                if (ev.type == EV_KEY and ev.code == KEY_POWER
-                                        and ev.value == 0):
+                                if ev.type != EV_KEY:
+                                    continue
+                                if ev.code == KEY_POWER and ev.value == 0:
                                     send(client, {"t": "exit"})
                                     quit_now = True
+                                elif (ev.code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN)
+                                      and ev.value in (1, 2)):
+                                    now = time.monotonic()
+                                    if now - last_vol < 0.06:
+                                        continue
+                                    last_vol = now
+                                    nudge_brightness(5 if ev.code == KEY_VOLUMEUP else -5)
                         except (BlockingIOError, OSError):
                             pass
 
