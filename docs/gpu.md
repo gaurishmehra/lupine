@@ -58,6 +58,10 @@ Built from the `super` dump, 48 MB unpacked, 63 libraries:
 /system/bin/linker64      bionic linker, out of com.android.runtime.apex
 /system/bin/cltest        OpenCL probe, built with the cross compiler
 /system/bin/gltest        GLES renderer: pbuffer -> glReadPixels -> /dev/fb0
+/system/bin/gpanel        timed GLES frame loop (draw/read/copy/pan breakdown)
+/system/bin/clpanel       OpenCL renderer + threaded pan, 60 fps
+/system/bin/clfbtest      the clImportMemoryARM zero-copy experiment
+/system/bin/rdtest        compares the four ways of getting pixels back
 /system/lib64/            49 libs + the ICD symlink: bionic (from the APEX) + framework
 /vendor/lib64/            14 libs: libGLES_mali.so + MTK's libged/libgpud/libgpu_aux
 /run.sh                   binds dev/proc/sys, chroots, tears down on exit
@@ -166,6 +170,56 @@ GPU output and not a stale framebuffer.
 
 `gltest plain` blits one solid colour instead, for bring-up. After either, the
 dashboard comes back with `kill -USR1 $(pgrep -f fbstatus)`.
+
+## Frame rate: what the panel actually does
+
+The panel is 720x1600 through fbdev, so every design has to hand pixels to
+`/dev/fb0` and then pan. Measured on this box, stage by stage:
+
+| | Pillow (today) | GLES straight loop | OpenCL + threaded pan |
+|---|---|---|---|
+| draw | 40.2 ms | 3.4 ms | in kernel |
+| readback to CPU | — | 14.1-78 ms | 2.6-7.4 ms |
+| copy into the fb | 1.3 ms | 6.5-9.2 ms | included above |
+| pan | 16.9 ms | 7.6-25 ms | 16.76 ms |
+| **frame rate** | ~17 fps ceiling | 13-16 fps | **59.6 fps** |
+
+Four things were measured rather than assumed:
+
+- **`glReadPixels` is the wrong tool.** 14.1 ms for 4.6 MB on a cleared pbuffer,
+  and it degrades to 20-78 ms when the GPU actually drew something.
+  `clEnqueueReadBuffer` moves the same payload in **2.6 ms**. A pixel-pack buffer
+  is worse still (33.9 ms), because mapping it stalls.
+- **Zero-copy is not available.** `clImportMemoryARM` exists and is exported, but
+  rejects the `/dev/fb0` mapping with `-6` (`CL_OUT_OF_HOST_MEMORY`) — the driver
+  will not pin framebuffer memory, so the frame must cross to the CPU.
+- **`/proc/mali/always_on=1` changes nothing.** Waking the GPU between frames is
+  not what costs time.
+- **The 16.76 ms pan is a metronome, not an overhead.** It is one 60 Hz vblank.
+  Once the render stage fits underneath it, the pan paces the loop for free.
+
+Two corollaries worth keeping:
+
+- Only one process may own the panel. With a stray `fbstatus` also drawing, the
+  same pipeline measures 43 fps instead of 60 — I lost an hour to that.
+- The render stage has to be *overlapped* with the pan, not faster than it. In
+  one thread the loop serialises and caps near 25 fps; with a panner thread it
+  sits at `max(render, pan)`.
+
+So `clpanel` is 60 fps: an OpenCL kernel writes the frame (tables for the
+sinusoids are computed on the host, so the kernel only fetches and mixes), the
+main thread reads it back, a second thread copies into the next tri-buffer frame
+and pans. Timings from a 5 s run:
+
+```
+59.6 fps | render+read  7.49 ms | pan 16.73 ms | worst render 7.46 ms
+```
+
+Two honest limits. It is a procedural demo, not the dashboard: text needs a glyph
+atlas and widget layout, which is the real work if the status panel is ever to be
+GPU-rendered. And without a DRM/KMS driver the GPU can never scan out itself, so
+the readback plus the pan stay in the path forever — this is the ceiling, not a
+step towards one.
 
 ## Vulkan: not there, and not worth chasing
 

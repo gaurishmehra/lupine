@@ -18,6 +18,9 @@ OUT=${OUT:-$(pwd)/android-chroot.tar.gz}
 CROSS=${CROSS:-aarch64-linux-gnu-gcc}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+# probes that get shipped in /system/bin
+BINS="cltest gltest gpanel clfbtest rdtest clpanel"
+
 log() { printf '== %s\n' "$*"; }
 
 for t in lpunpack debugfs unzip python3 tar "$CROSS"; do
@@ -57,8 +60,8 @@ mkdir -p "$TREE/system/bin"
 debugfs -R "dump /bin/linker64 $TREE/system/bin/linker64" "$WORK/apex/apex_payload.img" >/dev/null 2>&1
 chmod 755 "$TREE/system/bin/linker64"
 
-log "building cltest and gltest"
-for bin in cltest gltest; do
+log "building: $BINS"
+for bin in $BINS; do
     "$CROSS" -O2 -fPIE -pie -nostdlib -nostartfiles -Wall \
         -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -Wl,--allow-shlib-undefined \
         -o "$WORK/$bin" "$HERE/start.S" "$HERE/$bin.c" \
@@ -67,18 +70,22 @@ for bin in cltest gltest; do
 done
 
 log "pruning to the DT_NEEDED closure"
-# libOpenCL.so is not needed to run cltest (it is broken, see docs/gpu.md), but
-# shipping it keeps `cltest loader` usable as the diagnostic that proves it.
-python3 "$HERE/prune.py" "$TREE" "$WORK/ship" "$WORK/cltest" "$WORK/gltest" libOpenCL.so
+# libOpenCL.so is not needed to run anything here (it is broken, see docs/gpu.md),
+# but shipping it keeps `cltest loader` usable as the diagnostic that proves it.
+roots=""
+for bin in $BINS; do roots="$roots $WORK/$bin"; done
+python3 "$HERE/prune.py" "$TREE" "$WORK/ship" $roots libOpenCL.so
 
 log "laying out the chroot"
 mkdir -p "$WORK/ship/system/bin" "$WORK/ship/dev/__properties__"
-cp "$WORK/cltest" "$WORK/ship/system/bin/cltest"
-cp "$WORK/gltest" "$WORK/ship/system/bin/gltest"
+for bin in $BINS; do
+    cp "$WORK/$bin" "$WORK/ship/system/bin/$bin"
+    chmod 755 "$WORK/ship/system/bin/$bin"
+done
 cp "$TREE/system/bin/linker64" "$WORK/ship/system/bin/linker64"
+chmod 755 "$WORK/ship/system/bin/linker64"
 cp "$HERE/run.sh" "$WORK/ship/run.sh"
-chmod 755 "$WORK/ship/system/bin/cltest" "$WORK/ship/system/bin/gltest" \
-    "$WORK/ship/system/bin/linker64" "$WORK/ship/run.sh"
+chmod 755 "$WORK/ship/run.sh"
 
 # A DT_NEEDED on the main executable only searches the system namespace, and the
 # ICD lives under /vendor/lib64/egl. This symlink is load-bearing: drop it and

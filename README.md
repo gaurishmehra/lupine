@@ -86,7 +86,10 @@ account-gated and no public r26p0 build exists. The chroot needs no kernel chang
 and is removed with `rm -rf /opt/android`.
 
 A pbuffer needs no gralloc, so GLES renders and the pixels go to the panel via
-`glReadPixels` and `/dev/fb0`. Four traps with the exact error each one produces —
+`glReadPixels` and `/dev/fb0`. A GPU-rendered panel holds **59.6 fps** with the
+pan on its own thread (`clpanel`): the OpenCL kernel renders, a second thread
+blits into the next tri-buffer frame and pans. `glReadPixels` costs 14-78 ms for
+what `clEnqueueReadBuffer` moves in 2.6, so the kernel does the drawing. Four traps with the exact error each one produces —
 the APEX-resident `libc.so`, `__libc_init`'s structors pointer, MediaTek's loader
 returning `-1001`, and the system-namespace `DT_NEEDED` rule — are in
 [`docs/gpu.md`](docs/gpu.md), along with why Vulkan is a dead end here.
