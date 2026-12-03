@@ -1,0 +1,4 @@
+build/
+btssh.keystore
+btssh.apk
+*.idsig

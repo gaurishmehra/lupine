@@ -133,6 +133,12 @@ only completes for a paired device, an optional address allow list narrows it
 further, and sshd is key-only - password authentication is off machine-wide,
 see [`bluetooth/sshd-lupine.conf`](bluetooth/sshd-lupine.conf).
 
+On Android the client is a small app in [`android/`](android/README.md): it
+exposes the same channel on `127.0.0.1:2222` of the phone, so Termux or
+ConnectBot does `ssh -p 2222 root@127.0.0.1`. Android apps cannot open raw
+Bluetooth sockets, which is why that side needs an app and the laptop side does
+not.
+
 It is honest about being a radio: the byte round trip is about 50 ms and the
 throughput 25-30 kB/s, which is comfortable for a shell and wrong for moving
 files. That 50 ms is the link, not the software - a raw RFCOMM echo measures

@@ -12,6 +12,9 @@
 # the controller.
 #
 # usage: lupine-btssh start|stop|restart|status|pair [on|off]
+#        lupine-btssh allow <bdaddr>   # admit one more device, e.g. an Android phone
+#        lupine-btssh disallow <bdaddr>
+#        echo '<pubkey>' | lupine-btssh addkey   # authorise another client
 #
 # It listens on a small range of RFCOMM channels because the kernel allows one
 # connection per channel per peer: a second shell, or a stale connection left
@@ -107,7 +110,10 @@ pair() {
 		# closes itself.
 		bluetoothctl pairable on >/dev/null
 		bluetoothctl discoverable on >/dev/null
-		echo "pairing open for ${PAIR_SECONDS}s; on the client: btssh --pair"
+		echo "pairing open for ${PAIR_SECONDS}s"
+		echo "  on a Linux client: btssh --pair"
+		echo "  on Android: pair from Settings > Bluetooth"
+		echo "then add it: lupine-btssh allow <bdaddr>"
 		setsid sh -c "sleep $PAIR_SECONDS; bluetoothctl pairable off >/dev/null; \
 			bluetoothctl discoverable off >/dev/null" </dev/null >/dev/null 2>&1 &
 		;;
@@ -121,6 +127,52 @@ pair() {
 		return 2
 		;;
 	esac
+}
+
+allow_list() {
+	grep -v '^ *#' "$ALLOW_FILE" 2>/dev/null | grep . || echo "(empty: any paired device)"
+}
+
+allow() {
+	addr=$(echo "$1" | tr 'a-f' 'A-F' | tr -d ' ')
+	[ -n "$addr" ] || { echo "usage: lupine-btssh allow <bdaddr>"; return 2; }
+	if grep -qi "^ *$addr *$" "$ALLOW_FILE" 2>/dev/null; then
+		echo "$addr is already allowed"
+		return 0
+	fi
+	[ -f "$ALLOW_FILE" ] || printf '# Devices allowed to open the btssh channel.\n' > "$ALLOW_FILE"
+	echo "$addr" >> "$ALLOW_FILE"
+	stop >/dev/null
+	sleep 1
+	start
+	echo "allowed: $(allow_list | tr '\n' ' ')"
+}
+
+disallow() {
+	addr=$(echo "$1" | tr 'a-f' 'A-F' | tr -d ' ')
+	[ -n "$addr" ] || { echo "usage: lupine-btssh disallow <bdaddr>"; return 2; }
+	grep -vi "^ *$addr *$" "$ALLOW_FILE" > "$ALLOW_FILE.tmp" 2>/dev/null || :
+	mv "$ALLOW_FILE.tmp" "$ALLOW_FILE"
+	stop >/dev/null
+	sleep 1
+	start
+	echo "allowed now: $(allow_list | tr '\n' ' ')"
+}
+
+addkey() {
+	key=$(cat)
+	case "$key" in
+	ssh-*|ecdsa-*|sk-*) ;;
+	*) echo "usage: echo '<public key>' | lupine-btssh addkey"; return 2 ;;
+	esac
+	mkdir -p /root/.ssh && chmod 700 /root/.ssh
+	touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
+	if grep -qF "$key" /root/.ssh/authorized_keys; then
+		echo "that key is already authorised"
+		return 0
+	fi
+	echo "$key" >> /root/.ssh/authorized_keys
+	echo "key added: $(echo "$key" | awk '{print $1, substr($2, 1, 16) "..."}')"
 }
 
 status() {
@@ -151,5 +203,8 @@ case "$1" in
 	restart) stop; sleep 1; start ;;
 	status) status ;;
 	pair) shift; pair "$@" ;;
-	*) echo "usage: lupine-btssh start|stop|restart|status|pair on|off"; exit 2 ;;
+	allow) shift; allow "$@" ;;
+	addkey) addkey ;;
+	disallow) shift; disallow "$@" ;;
+	*) echo "usage: lupine-btssh start|stop|restart|status|pair on|off|allow <bdaddr>|disallow <bdaddr>"; exit 2 ;;
 esac

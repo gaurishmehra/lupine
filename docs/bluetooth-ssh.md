@@ -177,13 +177,39 @@ There is no IP layer at all, so there is no network to firewall and nothing
 beyond the one channel is exposed. The daemon's only outbound destination is
 `127.0.0.1:22`, hardcoded, so it cannot be used as a relay.
 
+## Android
+
+An Android phone cannot open raw `AF_BLUETOOTH` sockets from a script, so the
+client there is a small app: it takes the same RFCOMM channel and exposes it on
+`127.0.0.1:2222` of the phone, and the ssh client you already have (Termux,
+ConnectBot) connects to that. Real ssh, real sshd, same channel as the laptop.
+
+```
+laptop $ cd android && ./build.sh            # -> android/btssh.apk
+laptop $ adb install -r android/btssh.apk
+phone  # Settings > Bluetooth > pair with "lupine"   (box: lupine-btssh pair on)
+laptop $ lupine-btssh allow <phone-bdaddr>
+laptop $ echo '<phone pubkey>' | lupine-btssh addkey
+phone  # in the app: pick the box, port 2222, Start
+phone  # ssh -p 2222 root@127.0.0.1
+```
+
+Build details, the hidden-API caveat and what has *not* been tested on hardware:
+[`android/README.md`](../android/README.md).
+
 ## Adding another client
 
 ```
-phone  # lupine-btssh pair on         # 120 s window
-laptop $ btssh --pair                 # scan, pair, trust
-phone  # echo <laptop-bdaddr> >> /etc/bluetooth/btssh.allow && lupine-btssh restart
+phone  # lupine-btssh pair on              # 120 s window
+client $ btssh --pair                      # Linux client: scan, pair, trust
+phone  # lupine-btssh allow <client-bdaddr>
+phone  # echo '<client pubkey>' | lupine-btssh addkey
 ```
+
+`lupine-btssh allow` appends to `/etc/bluetooth/btssh.allow` and restarts the
+daemon; `disallow <bdaddr>` takes one back out. `addkey` appends a public key to
+root's `authorized_keys`, which saves the chicken-and-egg of a new client that
+cannot ssh in yet.
 
 The client needs `btssh` and python3 with `AF_BLUETOOTH` (stock CPython on
 Linux). It is a single file with no dependencies.

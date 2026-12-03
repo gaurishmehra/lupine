@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">btssh</string>
+    <string name="title_devices">Paired device (the box)</string>
+    <string name="title_port">Local port for the SSH client</string>
+    <string name="title_channel">First RFCOMM channel (22-25)</string>
+    <string name="start">Start bridge</string>
+    <string name="stop">Stop bridge</string>
+    <string name="hint_idle">Not running. Pick the box, then Start.</string>
+    <string name="hint_howto">Then, on this phone:\n\nTermux:  ssh -p %1$d user@127.0.0.1\nConnectBot: 127.0.0.1:%1$d\n\nSee docs/bluetooth-ssh.md for the box side.</string>
+    <string name="notif_channel">Bluetooth SSH bridge</string>
+    <string name="notif_title">Bluetooth SSH bridge</string>
+    <string name="notif_text">Listening on 127.0.0.1:%1$d</string>
+    <string name="no_devices">No paired devices. Pair with the box from Android settings first.</string>
+    <string name="need_permission">Bluetooth permission is required to list paired devices.</string>
+</resources>
