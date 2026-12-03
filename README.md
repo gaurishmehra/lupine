@@ -40,7 +40,7 @@ mirrors, either through the laptop over USB or over its own WiFi link.
 systemd. The rootfs ships it and this kernel is too old to run it. Details
 further down, because the reason decides what you can build on top.
 
-Bluetooth, modem, audio, camera, sensors, and touch input. `poweroff` does
+Modem, audio, camera, sensors, and touch input. `poweroff` does
 nothing since busybox is PID 1.
 
 The GPU does compute and offscreen rendering, but not Vulkan: these images ship
@@ -104,6 +104,17 @@ At 256 bytes everything works: 5 GHz, WPA2 and WPA3, DHCP, 433 Mbit/s, 0% loss.
 The rest was userspace. MediaTek's loader is not open source, so the kernel
 hands patch requests to a daemon on `/dev/stpwmt` and waits. Full write-up,
 patches and the daemon port: [`wifi/README.md`](wifi/README.md).
+
+## Bluetooth
+
+The same connsys chip does Bluetooth. The vendor driver only offers a char
+device that speaks raw HCI, so a small daemon, `stpbt-bridge`, sits between it
+and the kernel's serial HCI layer and BlueZ sees a normal `hci0`. Discovery and
+Secure Connections pairing work.
+
+The firmware misreports itself in three ways, and each one had to be corrected
+in that daemon before the kernel would bring the controller up. Details and
+the testing notes: [`docs/bluetooth.md`](docs/bluetooth.md).
 
 ## The bug that ate the night
 

@@ -1,0 +1,116 @@
+#!/bin/sh
+# lupine-bluetooth: Bluetooth on lupine (RMX2193, MT6768) with no init system.
+#
+# Three pieces, started in order:
+#   1. the D-Bus system bus, which bluetoothd talks to
+#   2. stpbt-bridge, which powers the BT half of the connsys chip on, gives it
+#      its BD address and attaches it to the kernel as hci0
+#   3. bluetoothd (BlueZ)
+#
+# Bluetooth shares the connsys chip with WiFi, so WiFi has to be powered on
+# first (/dev/wmtWifi present, firmware loaded). Until it is, opening
+# /dev/stpbt fails and this script just retries.
+#
+# The BD address comes from /etc/bluetooth/bdaddr: the phone's own address,
+# which Android keeps in the nvdata partition (/APCFG/APRDEB/BT_Addr). Without
+# the file the chip keeps its default placeholder address, which every
+# MediaTek device shares.
+#
+# usage: lupine-bluetooth start|stop|restart|status
+
+ADDR_FILE=/etc/bluetooth/bdaddr
+BRIDGE=/usr/local/bin/stpbt-bridge
+DAEMON=/usr/lib/bluetooth/bluetoothd
+LOG=/var/log/bluetoothd.log
+BRIDGE_LOG=/var/log/stpbt-bridge.log
+
+bridge_up() {
+	pidof stpbt-bridge >/dev/null && [ -e /sys/class/bluetooth/hci0 ]
+}
+
+start() {
+	if bridge_up && pidof bluetoothd >/dev/null; then
+		echo "bluetooth already up"
+		return 0
+	fi
+
+	mkdir -p /run/dbus
+	if ! pidof dbus-daemon >/dev/null; then
+		dbus-daemon --system --fork
+	fi
+
+	if [ ! -x "$BRIDGE" ]; then
+		echo "$BRIDGE missing"
+		return 1
+	fi
+	args=""
+	[ -s "$ADDR_FILE" ] && args="-a $(cat "$ADDR_FILE")"
+
+	i=0
+	until bridge_up || [ $i -ge 15 ]; do
+		# Both daemons detach themselves; keep them off this script's stdin so an
+		# ssh session running it returns.
+		"$BRIDGE" $args </dev/null >>"$BRIDGE_LOG" 2>&1
+		sleep 1
+		i=$((i + 1))
+	done
+	if ! bridge_up; then
+		echo "hci0 did not come up. Last bridge messages:"
+		tail -n 3 "$BRIDGE_LOG"
+		return 1
+	fi
+
+	if [ ! -x "$DAEMON" ]; then
+		echo "$DAEMON missing (apk add bluez)"
+		return 1
+	fi
+	# bluetoothd does not detach on its own here, so background it; the
+	# redirect keeps it off this script's stdin so an ssh session returns.
+	if ! pidof bluetoothd >/dev/null; then
+		setsid "$DAEMON" </dev/null >>"$LOG" 2>&1 &
+	fi
+	sleep 2
+	if pidof bluetoothd >/dev/null; then
+		echo "bluetooth up: $(hciconfig hci0 2>/dev/null | sed -n 's/.*BD Address: *//p' | awk '{print $1}')"
+		return 0
+	fi
+	echo "bluetoothd did not start. Last log lines:"
+	tail -n 3 "$LOG"
+	return 1
+}
+
+stop() {
+	killall bluetoothd 2>/dev/null
+	# Closing /dev/stpbt powers the controller off again.
+	killall stpbt-bridge 2>/dev/null
+	i=0
+	while bridge_up && [ $i -lt 25 ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	echo "bluetooth down"
+}
+
+status() {
+	if bridge_up; then
+		echo "hci0:      $(hciconfig hci0 2>/dev/null | sed -n 's/.*BD Address: *//p' | awk '{print $1}'), $(hciconfig hci0 2>/dev/null | grep -o -E 'UP RUNNING|DOWN' | head -1)"
+	else
+		echo "hci0:      absent"
+	fi
+	# bluetoothctl waits forever for bluetoothd, so only ask when it is up.
+	known=0
+	if pidof bluetoothd >/dev/null; then
+		known=$(timeout 5 bluetoothctl devices 2>/dev/null | wc -l)
+	fi
+	echo "devices:   $known known"
+	if bridge_up; then echo "bridge:    running"; else echo "bridge:    stopped"; fi
+	if pidof bluetoothd >/dev/null; then echo "bluetoothd: running"; else echo "bluetoothd: stopped"; fi
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	status) status ;;
+	restart) stop; start ;;
+	*) echo "usage: lupine-bluetooth start|stop|restart|status"; exit 2 ;;
+esac

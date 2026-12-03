@@ -134,6 +134,12 @@ if [ -x /usr/local/bin/lupine-hotspot ]; then
 	/usr/local/bin/lupine-hotspot start >/var/log/hotspot.log 2>&1
 fi
 
+# Bluetooth shares the connsys chip with WiFi, which the boot hook powered on
+# before starting this daemon, so it rides along the same way
+if [ -x /usr/local/bin/lupine-bluetooth ]; then
+	/usr/local/bin/lupine-bluetooth start >/var/log/bluetooth-start.log 2>&1
+fi
+
 while :; do
 	sleep "$INTERVAL"
 	step
