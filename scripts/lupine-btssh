@@ -12,9 +12,13 @@
 # the controller.
 #
 # usage: lupine-btssh start|stop|restart|status|pair [on|off]
+#
+# It listens on a small range of RFCOMM channels because the kernel allows one
+# connection per channel per peer: a second shell, or a stale connection left
+# by a killed client, would otherwise lock everyone out with EBUSY.
 
 DAEMON=/usr/local/bin/btssh-daemon
-CHANNEL=22
+CHANNELS=22-25
 LOG=/var/log/btssh.log
 PIDFILE=/run/btssh.pid
 ALLOW_FILE=/etc/bluetooth/btssh.allow
@@ -37,7 +41,7 @@ start() {
 		return 1
 	fi
 	if running; then
-		echo "btssh already up on channel $CHANNEL"
+		echo "btssh already up on channels $CHANNELS"
 		return 0
 	fi
 	if [ ! -x "$DAEMON" ]; then
@@ -58,7 +62,7 @@ start() {
 	bluetoothctl system-alias "$ALIAS" >/dev/null 2>&1
 
 	rm -f "$PIDFILE"
-	"$DAEMON" -c "$CHANNEL" -P "$PIDFILE" </dev/null >>"$LOG" 2>&1
+	"$DAEMON" -c "$CHANNELS" -P "$PIDFILE" </dev/null >>"$LOG" 2>&1
 	i=0
 	until running || [ $i -ge 5 ]; do
 		sleep 0.2
@@ -69,7 +73,7 @@ start() {
 		tail -n 3 "$LOG"
 		return 1
 	fi
-	echo "ssh over bluetooth up: channel $CHANNEL, as $(bdaddr)"
+	echo "ssh over bluetooth up: channels $CHANNELS, as $(bdaddr)"
 	return 0
 }
 
@@ -126,7 +130,7 @@ status() {
 		echo "hci0:      absent"
 	fi
 	if running; then
-		echo "btssh:     running, channel $CHANNEL -> 127.0.0.1:22"
+		echo "btssh:     running, channels $CHANNELS -> 127.0.0.1:22"
 	else
 		echo "btssh:     stopped"
 	fi

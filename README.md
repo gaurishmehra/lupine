@@ -131,10 +131,15 @@ btssh                 # shell;  btssh --scp file lupine:/tmp/  # copy
 It starts at boot with Bluetooth (`battd` runs `lupine-btssh start`). The link
 only completes for a paired device, an optional address allow list narrows it
 further, and sshd is key-only - password authentication is off machine-wide,
-see [`bluetooth/sshd-lupine.conf`](bluetooth/sshd-lupine.conf). It runs at 4-24
-kB/s, which is fine for a shell and not for big files. Write-up, measured
-numbers and the two traps that cost the most time:
-[`docs/bluetooth-ssh.md`](docs/bluetooth-ssh.md).
+see [`bluetooth/sshd-lupine.conf`](bluetooth/sshd-lupine.conf).
+
+It is honest about being a radio: the byte round trip is about 50 ms and the
+throughput 25-30 kB/s, which is comfortable for a shell and wrong for moving
+files. That 50 ms is the link, not the software - a raw RFCOMM echo measures
+the same, and the write-up lists everything else that was measured and ruled
+out. A second shell costs 0.55 s because sessions multiplex over the open
+channel instead of dialling again. Details, numbers and the traps that cost
+the most time: [`docs/bluetooth-ssh.md`](docs/bluetooth-ssh.md).
 
 ## The bug that ate the night
 

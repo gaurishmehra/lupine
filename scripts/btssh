@@ -40,6 +40,7 @@ BTSSH_CHANNEL, BTSSH_USER), then ~/.config/btssh/config with `key=value` lines:
 """
 
 import argparse
+import errno
 import os
 import shlex
 import socket
@@ -50,9 +51,24 @@ import time
 
 CHUNK = 64 * 1024
 SEND_MAX = 4096		# see copy(): RFCOMM cannot take a large single write
-DEFAULT_CHANNEL = 22
+DEFAULT_CHANNELS = "22-25"
 DEFAULT_NAME = "lupine"
 CONFIG = os.path.expanduser("~/.config/btssh/config")
+
+
+def parse_channels(spec):
+	"""'22-25' or '22,23' -> [22, 23, 24, 25]."""
+	out = []
+	for part in str(spec).split(","):
+		part = part.strip()
+		if not part:
+			continue
+		if "-" in part:
+			first, last = part.split("-", 1)
+			out.extend(range(int(first), int(last) + 1))
+		else:
+			out.append(int(part))
+	return sorted(set(out))
 
 
 def say(msg):
@@ -110,24 +126,32 @@ def is_paired(addr):
 	return "Paired: yes" in out
 
 
-def dial(addr, channel, retries=3, timeout=12.0):
-	"""Open the RFCOMM channel. The first attempt usually has to page the
-	phone, so a failure is retried rather than treated as fatal."""
+def dial(addr, channels, retries=3, timeout=12.0):
+	"""Open one RFCOMM channel out of the range the daemon listens on.
+
+	The kernel allows a single RFCOMM connection per channel per peer, so a
+	busy channel means "somebody else is using it", not "broken": EBUSY moves
+	straight on to the next one. Anything else is usually paging, which takes
+	a few seconds, so it is retried."""
 	last = None
 	for attempt in range(1, retries + 1):
-		s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM,
-				  socket.BTPROTO_RFCOMM)
-		s.settimeout(timeout)
-		try:
-			s.connect((addr, channel))
-			s.settimeout(None)
-			return s
-		except OSError as e:
-			last = e
-			s.close()
-			if attempt < retries:
-				time.sleep(1)
-	say("cannot open RFCOMM channel %d on %s: %s" % (channel, addr, last))
+		for channel in channels:
+			s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM,
+					  socket.BTPROTO_RFCOMM)
+			s.settimeout(timeout)
+			try:
+				s.connect((addr, channel))
+				s.settimeout(None)
+				return s, channel
+			except OSError as e:
+				last = e
+				s.close()
+				if e.errno == errno.EBUSY:
+					continue
+		if attempt < retries:
+			time.sleep(1)
+	say("cannot open any of channels %s on %s: %s"
+	    % (",".join(str(c) for c in channels), addr, last))
 	if not is_paired(addr):
 		say("that device is not paired. Pair it once: btssh --pair")
 	else:
@@ -180,17 +204,23 @@ def splice(a, b):
 			pass
 
 
-def bridge(local, addr, channel):
+def bridge(local, addr, channels):
 	"""One ssh connection: loopback TCP <-> RFCOMM."""
+	# Small writes on the loopback hop must not wait on Nagle; that is ~40 ms
+	# of pure added latency per keystroke, on top of the radio's own delay.
 	try:
-		bt = dial(addr, channel)
+		local.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+	except OSError:
+		pass
+	try:
+		bt, _ = dial(addr, channels)
 	except SystemExit:
 		local.close()
 		return
 	splice(local, bt)
 
 
-def serve(listener, addr, channel, child):
+def serve(listener, addr, channels, child):
 	"""Accept ssh's connections until ssh itself exits."""
 	status = 0
 	while True:
@@ -204,16 +234,16 @@ def serve(listener, addr, channel, child):
 			continue
 		except OSError:
 			break
-		threading.Thread(target=bridge, args=(conn, addr, channel),
+		threading.Thread(target=bridge, args=(conn, addr, channels),
 				 daemon=True).start()
 	listener.close()
 	return status
 
 
-def proxy(addr, channel):
+def proxy(addr, channels):
 	"""stdin/stdout <-> RFCOMM, for `--proxy` and for use as a ProxyCommand
 	where the calling shell is well behaved."""
-	s = dial(addr, channel)
+	s, _ = dial(addr, channels)
 
 	def socket_to_stdout():
 		try:
@@ -283,6 +313,13 @@ def run(cfg, args, tool, port):
 		  # so an existing known_hosts entry is reused and nothing is
 		  # learned again on every run.
 		  "-o", "HostKeyAlias=%s" % args.host,
+		  # One dial costs ~1-2 s of paging and handshake. With a multiplex
+		  # socket, the second shell (or a --scp alongside it) rides the
+		  # session that is already open and starts immediately. No
+		  # ControlPersist: the master lives only as long as the first
+		  # session, so nothing is left behind holding a channel.
+		  "-o", "ControlMaster=auto",
+		  "-o", "ControlPath=~/.ssh/btssh-%s" % args.host,
 		  "-o", "ServerAliveInterval=15",
 		  "-o", "ServerAliveCountMax=3",
 		  # The link is ~20 kB/s and terminal output is mostly text.
@@ -325,9 +362,9 @@ def do_pair(addr, name):
 	return 0
 
 
-def do_test(addr, channel):
+def do_test(addr, channels):
 	started = time.time()
-	s = dial(addr, channel, retries=1)
+	s, channel = dial(addr, channels, retries=1)
 	elapsed = time.time() - started
 	s.close()
 	say("channel %d on %s answered in %.2f s" % (channel, addr, elapsed))
@@ -337,7 +374,8 @@ def do_test(addr, channel):
 def main():
 	ap = argparse.ArgumentParser(description="ssh to lupine over Bluetooth")
 	ap.add_argument("-a", "--addr", help="phone's Bluetooth address")
-	ap.add_argument("-c", "--channel", type=int, help="RFCOMM channel")
+	ap.add_argument("-c", "--channel", help="RFCOMM channels: 22-25 or 22,23 "
+			"(default %s)" % DEFAULT_CHANNELS)
 	ap.add_argument("-u", "--user", help="remote user for ssh")
 	ap.add_argument("-H", "--host", help="ssh destination name (default %s)"
 			% DEFAULT_NAME)
@@ -353,12 +391,12 @@ def main():
 	args.rest = rest
 
 	if args.proxy:
-		return proxy(args.proxy[0], int(args.proxy[1]))
+		return proxy(args.proxy[0], parse_channels(args.proxy[1]))
 
 	cfg = read_config()
-	args.channel = args.channel or int(cfg.get("channel") or
-					   os.environ.get("BTSSH_CHANNEL") or
-					   DEFAULT_CHANNEL)
+	channels = parse_channels(args.channel or cfg.get("channel") or
+				  os.environ.get("BTSSH_CHANNEL") or
+				  DEFAULT_CHANNELS)
 	args.name = args.name or cfg.get("name") or DEFAULT_NAME
 	args.host = args.host or cfg.get("host") or args.name
 	args.user = args.user or cfg.get("user") or os.environ.get("BTSSH_USER")
@@ -371,7 +409,7 @@ def main():
 		if not addr:
 			say("no address known for '%s'" % args.name)
 			return 1
-		return do_test(addr, args.channel)
+		return do_test(addr, channels)
 	if not addr:
 		say("no Bluetooth address for '%s'. Set one: btssh -a <bdaddr>, "
 		    "BTSSH_ADDR, or addr= in %s" % (args.name, CONFIG))
@@ -401,7 +439,7 @@ def main():
 			say("cannot run %s: %s" % (tool, e))
 			os._exit(1)
 
-	status = serve(listener, addr, args.channel, child)
+	status = serve(listener, addr, channels, child)
 	return os.waitstatus_to_exitcode(status)
 
 

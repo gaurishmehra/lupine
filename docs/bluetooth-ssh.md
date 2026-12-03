@@ -9,8 +9,12 @@ laptop $ btssh                 # a shell as user
 laptop $ btssh -u root         # as root
 laptop $ btssh --scp file lupine:/tmp/   # scp, same channel
 laptop $ btssh --test          # dial the channel and report
-phone  # lupine-btssh status   # address, channel, allow list, sessions
+phone  # lupine-btssh status   # address, channels, allow list, sessions
 ```
+
+Opening a second shell while one is already running costs nothing: the client
+sets `ControlMaster=auto`, so extra sessions multiplex over the channel that is
+already open instead of dialling the radio again (0.55 s versus a cold 2-3 s).
 
 Verified on the device 2026-12-03: interactive shell with a pty, `scp` both
 directions, `sftp`, and 512 kB pushed and pulled with matching md5s.
@@ -20,12 +24,18 @@ directions, `sftp`, and 512 kB pushed and pulled with matching md5s.
 ```
 ssh client
   | loopback TCP (127.0.0.1, ephemeral port)
-btssh (laptop)          listens, bridges each connection onto the channel
-  | RFCOMM channel 22
-btssh-daemon (phone)    btssh-daemon, accept, bridge to loopback
+btssh (laptop)          listens, bridges each connection onto a channel
+  | RFCOMM channels 22-25
+btssh-daemon (phone)    accepts, bridges each connection to loopback
   | TCP 127.0.0.1:22
 sshd                    the box's own sshd, untouched
 ```
+
+A range of channels, not one: the kernel allows a single RFCOMM connection per
+channel per peer, and a second attempt fails with `EBUSY`. With one channel, a
+second shell - or a connection left behind by a killed client - locks everyone
+out until the link drops. The daemon listens on 22-25 and the client walks them
+in order, skipping a busy one.
 
 The phone's own sshd answers, so everything ssh is supposed to do works: pty,
 window resizes, scp, sftp, port forwards, ControlMaster. Nothing in the ssh
@@ -74,9 +84,39 @@ instead: no shell, no bytes nobody asked for. `--proxy` still exists for
 well-behaved shells, and `SHELL=/bin/sh ssh -o ProxyCommand=...` is the way to
 use it from fish.
 
-A third, smaller one: `pidof btssh-daemon` can never match, because the daemon
+A third: one RFCOMM channel carries one connection per peer. A stale
+connection from a killed client therefore blocks new ones with `EBUSY` until
+the link drops, which is why the daemon listens on a range and the client
+walks it.
+
+A fourth, smaller one: `pidof btssh-daemon` can never match, because the daemon
 is a Python script and the process is `python3`. It writes `/run/btssh.pid` and
 the control script uses that.
+
+## Latency: what it is, and what it is not
+
+A byte round trip through the whole stack measures a median of about 50 ms,
+with a floor of 8 ms and a p90 near 100 ms. That is noticeable when typing,
+and it is entirely the Bluetooth link: the same measurement on a raw RFCOMM
+echo server, with no ssh and no daemon splice in the path, gives the same 50 ms.
+Everything above the radio was ruled out by measurement, not by argument:
+
+| Suspect | How it was tested | Result |
+|---|---|---|
+| ssh, sshd, the two splices | raw RFCOMM echo vs a full ssh session | 50 ms vs 52 ms, identical |
+| Nagle on the phone's loopback hop | `sshd -i` fed the RFCOMM socket directly, no TCP anywhere | 54 ms, identical |
+| WiFi/BT coexistence on connsys | hotspot stopped, ap0 down | 53-58 ms, identical |
+| CPU deep idle (`mcdi`) and governor | interleaved A/B, three rounds of default vs `performance` + `mcdi` disabled | 53/53, 58/57, 56/50 ms |
+| Link sniff | `hciconfig hci0 lp RSWITCH` on the phone | no change |
+| The link sleeping between packets | RTT measured while a bulk upload saturated it | 61 ms, no change |
+| Laptop adapter USB autosuspend | `/sys/bus/usb/devices/*/power/control` | already `on` |
+| The splice's write size | 4 kB slices vs one large write | throughput yes, latency no |
+
+So there is nothing left to win in userspace: the delay is in the MediaTek
+controller/firmware path for this combo chip. What the client does instead is
+make sessions *reusable*, which is what actually shows up in use - the second
+and third shell cost 0.55 s, because they ride the connection that is already
+open rather than paying for a dial and a handshake again.
 
 ## Security
 
@@ -123,10 +163,12 @@ climb, so none of this rides the cable.
 
 | What | Result |
 |---|---|
-| Channel dial | 1.18 s cold (paging the phone) |
+| Channel dial | 1.2 s cold (paging the phone) |
+| Second shell alongside an open one | 0.55 s (ControlMaster, no dial) |
 | Interactive shell, pty | works, `/dev/pts/2` |
+| Byte round trip (RTT) | median 50 ms, min 8 ms, p90 ~100 ms |
 | Raw RFCOMM throughput, no ssh | 1 MB in 28.8 s (36 kB/s) |
-| 512 kB upload over ssh | 21.5 s, md5 exact (~24 kB/s) |
+| 512 kB upload over ssh | 17-21 s, md5 exact (~25-30 kB/s) |
 | 512 kB download over ssh | 24.6 s to 2m09s, md5 exact (~4-21 kB/s) |
 | Same 512 kB upload over USB, for scale | 0.19 s |
 
@@ -148,7 +190,9 @@ binary transfers `-o Compression=no` is measurably faster (32 s vs 11 s for
 - **A client for anything that is not a Linux box with python3.** Android would
   need the same RFCOMM client; nothing here depends on features Linux-only,
   but it has not been written.
-- **Throughput.** The chain is `RFCOMM -> userspace splice -> pty -> kernel HCI
-  line discipline -> stpbt-bridge -> /dev/stpbt`, and the HCI-over-pty bridge
-  caps it before the radio does. Fixing that means moving BNEP into the kernel
-  path, i.e. the PAN work above.
+- **Throughput and latency.** The chain is `RFCOMM -> userspace splice -> pty ->
+  kernel HCI line discipline -> stpbt-bridge -> /dev/stpbt`. The 50 ms RTT is
+  not the splices (proven above), so the remaining candidates are the
+  stpbt-bridge's HCI-over-pty pump and the MTK controller firmware. Telling
+  them apart needs timestamps on ACL packets inside `stpbt-bridge.c`, which
+  does not have them today; that is the next measurement, not a guess.

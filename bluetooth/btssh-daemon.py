@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-# btssh-daemon - a real sshd behind a Bluetooth RFCOMM channel.
+# btssh-daemon - a real sshd behind Bluetooth RFCOMM channels.
 #
 # The box has no usable network most of the time: WiFi is not always up and the
 # USB gadget needs a cable. Bluetooth is always there, and Linux can carry a
 # byte stream over RFCOMM with nothing but the kernel's CONFIG_BT_RFCOMM, so
-# this daemon turns one RFCOMM channel into a pipe to the local sshd:
+# this daemon turns RFCOMM channels into pipes to the local sshd:
 #
-#   laptop:  ssh -o ProxyCommand="btssh"
+#   laptop:  btssh
 #               |                       ^
 #               v                       |
 #            RFCOMM channel 22 ---> this daemon ---> 127.0.0.1:22 (sshd)
@@ -16,7 +16,13 @@
 # port forwarding, ControlMaster and agent forwarding all behave exactly as
 # they do over a cable. None of it needs an IP address, BNEP, DHCP, routing or
 # a firewall rule, and no BlueZ profile or SDP record is involved - the channel
-# number is fixed and both ends know it.
+# numbers are fixed and both ends know them.
+#
+# Why a range of channels: the kernel allows one RFCOMM connection per channel
+# per peer, and a second attempt gets EBUSY. A single channel therefore means a
+# second shell (or a stale connection from a killed client) locks everyone out
+# until the link drops. Listening on a small range, which the client walks in
+# order, makes concurrent sessions just work.
 #
 # Why not BNEP/PAN: that needs a persistent D-Bus registrar on the phone to
 # publish the NAP SDP record (BlueZ tears the record down when the registering
@@ -24,7 +30,7 @@
 # socket and a splice, and it still gives a full ssh session.
 #
 # Security, in layers:
-#   - the listening socket asks for BT_SECURITY_MEDIUM before it binds, so the
+#   - every listening socket asks for BT_SECURITY_MEDIUM before it binds, so the
 #     kernel only completes a connection over an authenticated, encrypted link,
 #     i.e. from a device that was paired with this phone;
 #   - /etc/bluetooth/btssh.allow, if it holds any addresses, narrows that to an
@@ -32,7 +38,7 @@
 #   - sshd still authenticates with keys. The Bluetooth link is the carrier,
 #     not the credential.
 #
-# usage: btssh-daemon [-c channel] [-p sshd-port] [-a allow-file] [-f]
+# usage: btssh-daemon [-c 22-25] [-p sshd-port] [-a allow-file] [-f]
 
 import argparse
 import atexit
@@ -48,17 +54,32 @@ BDADDR_ANY = "00:00:00:00:00:00"
 SOL_BLUETOOTH = getattr(socket, "SOL_BLUETOOTH", 274)
 BT_SECURITY = getattr(socket, "BT_SECURITY", 4)
 SEC_MEDIUM = 2			# authenticated + encrypted link
-DEFAULT_CHANNEL = 22
+DEFAULT_CHANNELS = "22-25"
 DEFAULT_SSHD = 22
 DEFAULT_ALLOW = "/etc/bluetooth/btssh.allow"
 DEFAULT_PIDFILE = "/run/btssh.pid"
 CHUNK = 64 * 1024
-SEND_MAX = 4096		# see copy(): RFCOMM cannot take a large single write
+SEND_MAX = 4096			# see copy(): RFCOMM cannot take a large single write
 
 
 def log(msg):
 	sys.stderr.write("%s btssh: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
 	sys.stderr.flush()
+
+
+def parse_channels(spec):
+	"""'22-25' or '22,23' -> [22, 23, 24, 25]."""
+	out = []
+	for part in str(spec).split(","):
+		part = part.strip()
+		if not part:
+			continue
+		if "-" in part:
+			first, last = part.split("-", 1)
+			out.extend(range(int(first), int(last) + 1))
+		else:
+			out.append(int(part))
+	return sorted(set(out))
 
 
 def read_allow(path):
@@ -125,8 +146,14 @@ def handle(conn, peer, sshd_port, allow):
 		conn.close()
 		return
 	upstream.settimeout(None)
+	# Latency, not throughput: without this, small writes on the loopback hop
+	# wait on Nagle for an ACK, which is visible as ~40 ms per keystroke on top
+	# of the radio's own delay.
+	try:
+		upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+	except OSError:
+		pass
 
-	# to_sshd: bluetooth -> tcp, from_sshd: tcp -> bluetooth
 	stats = {"up": 0, "down": 0}
 	up = threading.Thread(target=copy, args=(conn, upstream, stats, "up"), daemon=True)
 	down = threading.Thread(target=copy, args=(upstream, conn, stats, "down"), daemon=True)
@@ -155,6 +182,24 @@ def listen(channel):
 	s.bind((BDADDR_ANY, channel))
 	s.listen(8)
 	return s
+
+
+def serve_channel(srv, channel, sshd_port, allow):
+	log("listening on RFCOMM channel %d -> 127.0.0.1:%d%s"
+	    % (channel, sshd_port,
+	       ", allow list %s" % ",".join(allow) if allow
+	       else ", any paired device"))
+	while True:
+		try:
+			conn, peer = srv.accept()
+		except OSError as e:
+			log("accept on channel %d: %s" % (channel, e))
+			time.sleep(1)
+			continue
+		conn.settimeout(None)
+		threading.Thread(target=handle,
+				 args=(conn, peer, sshd_port, allow),
+				 daemon=True).start()
 
 
 def detach():
@@ -191,7 +236,8 @@ def write_pidfile(path):
 
 def main():
 	ap = argparse.ArgumentParser(add_help=True)
-	ap.add_argument("-c", "--channel", type=int, default=DEFAULT_CHANNEL)
+	ap.add_argument("-c", "--channels", default=DEFAULT_CHANNELS,
+			help="RFCOMM channels to listen on: 22-25 or 22,23")
 	ap.add_argument("-p", "--sshd-port", type=int, default=DEFAULT_SSHD)
 	ap.add_argument("-a", "--allow-file", default=DEFAULT_ALLOW)
 	ap.add_argument("-P", "--pidfile", default=DEFAULT_PIDFILE)
@@ -199,11 +245,19 @@ def main():
 	args = ap.parse_args()
 
 	allow = read_allow(args.allow_file)
-	try:
-		srv = listen(args.channel)
-	except OSError as e:
-		# EADDRINUSE means another instance already owns the channel.
-		log("cannot listen on RFCOMM channel %d: %s" % (args.channel, e))
+	channels = parse_channels(args.channels)
+
+	# Bind before detaching: a busy channel is then a message in the terminal
+	# rather than a daemon that looks healthy and serves nothing. The sockets
+	# survive the fork, so the servers just take them over.
+	listeners = []
+	for channel in channels:
+		try:
+			listeners.append((channel, listen(channel)))
+		except OSError as e:
+			log("cannot listen on RFCOMM channel %d: %s" % (channel, e))
+	if not listeners:
+		log("no usable channel in %s" % args.channels)
 		return 1
 
 	if not args.foreground:
@@ -211,31 +265,21 @@ def main():
 
 	write_pidfile(args.pidfile)
 
+	stop = threading.Event()
+
 	def on_signal(signum, frame):
-		raise SystemExit(0)
+		stop.set()
 
 	signal.signal(signal.SIGTERM, on_signal)
 	signal.signal(signal.SIGINT, on_signal)
 
-	log("listening on RFCOMM channel %d -> 127.0.0.1:%d%s"
-	    % (args.channel, args.sshd_port,
-	       ", allow list %s" % ",".join(allow) if allow else ", any paired device"))
+	for channel, srv in listeners:
+		threading.Thread(target=serve_channel,
+				 args=(srv, channel, args.sshd_port, allow),
+				 daemon=True).start()
 
-	try:
-		while True:
-			try:
-				conn, peer = srv.accept()
-			except OSError as e:
-				log("accept: %s" % e)
-				time.sleep(1)
-				continue
-			conn.settimeout(None)
-			threading.Thread(target=handle,
-					 args=(conn, peer, args.sshd_port, allow),
-					 daemon=True).start()
-	finally:
-		srv.close()
-		log("stopped")
+	stop.wait()
+	log("stopped")
 
 
 if __name__ == "__main__":
