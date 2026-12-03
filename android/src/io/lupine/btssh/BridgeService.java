@@ -170,21 +170,41 @@ public class BridgeService extends Service {
         if (adapter == null) {
             throw new IllegalStateException("no Bluetooth adapter");
         }
-        if (adapter.isDiscovering()) {
-            adapter.cancelDiscovery();
+        try {
+            if (adapter.isDiscovering()) {
+                adapter.cancelDiscovery();
+            }
+        } catch (SecurityException e) {
+            // BLUETOOTH_SCAN not granted. Dialling a channel does not need
+            // discovery, so this must never be the reason a session fails.
+            Log.w(TAG, "discovery state unavailable, carrying on", e);
         }
         BluetoothDevice dev = adapter.getRemoteDevice(mac);
 
-        Exception last = null;
+        // Every attempt is recorded, not just the last one: when a dial fails
+        // the message on screen is the only diagnostic there is.
+        StringBuilder why = new StringBuilder();
         for (int ch = baseChannel; ch < baseChannel + 4; ch++) {
             for (String name : new String[]{"createRfcommSocket", "createInsecureRfcommSocket"}) {
                 try {
-                    Method m = dev.getClass().getMethod(name, int.class);
+                    Method m = null;
+                    try {
+                        m = dev.getClass().getMethod(name, int.class);
+                    } catch (NoSuchMethodException hidden) {
+                        // Hidden API: getMethod only sees public methods.
+                        m = dev.getClass().getDeclaredMethod(name, int.class);
+                        m.setAccessible(true);
+                    }
                     BluetoothSocket s = (BluetoothSocket) m.invoke(dev, ch);
                     s.connect();
                     return s;
                 } catch (Exception e) {
-                    last = e;
+                    why.append(" ch").append(ch).append('.').append(name)
+                            .append(": ").append(e.getClass().getSimpleName());
+                    if (e.getMessage() != null) {
+                        why.append(' ').append(e.getMessage());
+                    }
+                    why.append(';');
                 }
             }
         }
@@ -193,9 +213,12 @@ public class BridgeService extends Service {
             s.connect();
             return s;
         } catch (Exception e) {
-            last = e;
+            why.append(" sdp: ").append(e.getClass().getSimpleName());
+            if (e.getMessage() != null) {
+                why.append(' ').append(e.getMessage());
+            }
         }
-        throw last != null ? last : new IllegalStateException("no channel answered");
+        throw new IllegalStateException(why.toString());
     }
 
     /** Copy both directions; when either finishes, give the other a moment, then close. */

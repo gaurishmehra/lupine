@@ -71,6 +71,11 @@ public class MainActivity extends Activity {
                 != PackageManager.PERMISSION_GRANTED) {
             want.add(Manifest.permission.BLUETOOTH_CONNECT);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                != PackageManager.PERMISSION_GRANTED) {
+            want.add(Manifest.permission.BLUETOOTH_SCAN);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -173,6 +178,9 @@ public class MainActivity extends Activity {
                     .append(BridgeService.bytes / 1024)
                     .append(" kB carried.\n\n")
                     .append(getString(R.string.hint_howto, port));
+            if (BridgeService.lastError != null) {
+                sb.append("\n\nLast error: ").append(BridgeService.lastError);
+            }
         } else {
             sb.append(getString(R.string.hint_idle));
             if (BridgeService.lastError != null) {

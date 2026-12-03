@@ -72,6 +72,27 @@ notification permissions the first time it runs.
 Leave the bridge running and the notification will keep it alive; the box
 enforces the rest (paired link, allow list, key-only ssh).
 
+## Troubleshooting
+
+**`Connection reset by peer` the moment you connect.** The app accepted the TCP
+connection and then closed it, which means its RFCOMM dial threw. The app's
+`Last error:` line names the exception - read it. The box is the other half of
+the diagnosis: if `lupine-btssh status` and `/var/log/btssh.log` show no
+`connect from <your-phone>`, the failure never reached the radio and is entirely
+app-side.
+
+Version 1.0 failed every dial this way: its first act was
+`BluetoothAdapter.isDiscovering()`, and on Android 12+ that needs
+`BLUETOOTH_SCAN`, which 1.0 neither declared nor requested - so it threw
+`SecurityException` per connection with the listener perfectly healthy. 1.1
+declares and requests `BLUETOOTH_SCAN`, treats discovery as optional, retries
+the hidden method through `getDeclaredMethod`, and prints every attempt's
+exception instead of only the last one.
+
+**Nothing in the app's device spinner.** The permission prompt was declined, or
+the phone is not bonded to the box. `lupine-btssh pair on` on the box, then pair
+from Android settings.
+
 ## Limits, stated plainly
 
 - **Not run on hardware yet.** It compiles, signs, and the APK is valid
