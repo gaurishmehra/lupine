@@ -50,7 +50,8 @@ import threading
 import time
 
 CHUNK = 64 * 1024
-SEND_MAX = 4096		# see copy(): RFCOMM cannot take a large single write
+SEND_MAX = int(os.environ.get("BTSSH_SEND_MAX", "8192"))	# see copy(): RFCOMM
+					# cannot take a large single write; override to tune
 DEFAULT_CHANNELS = "22-25"
 DEFAULT_NAME = "lupine"
 CONFIG = os.path.expanduser("~/.config/btssh/config")
@@ -331,6 +332,13 @@ def run(cfg, args, tool, port):
 	argv += ["-p" if tool == "ssh" else "-P", str(port)]
 
 	opts, command = split_ssh_args(args.rest)
+	if args.tmux:
+		# A pty is what makes tmux usable, and tmux is what makes a slow link
+		# bearable for full-screen programs: it sends screen diffs instead of
+		# the whole redraw, and the session survives the radio dropping.
+		opts = ["-t"] + opts
+		if not command:
+			command = ["tmux", "new-session", "-A", "-s", "main"]
 	argv += opts
 	if tool == "scp":
 		argv += command
@@ -387,6 +395,8 @@ def main():
 			help="dial the channel and report, no ssh")
 	ap.add_argument("--scp", action="store_true", help="run scp instead of ssh")
 	ap.add_argument("--sftp", action="store_true", help="run sftp instead of ssh")
+	ap.add_argument("--tmux", action="store_true",
+			help="attach or create a tmux session on the phone")
 	args, rest = ap.parse_known_args()
 	args.rest = rest
 
@@ -416,6 +426,23 @@ def main():
 		return 1
 
 	# Bind before fork so the port is ours and ssh can be told about it.
+	# A master socket from a session that died uncleanly is worse than none:
+	# ssh prints "ControlSocket ... already exists, disabling multiplexing"
+	# on every run. Probe it and take it away if nobody is home.
+	control_path = os.path.expanduser("~/.ssh/btssh-%s" % args.host)
+	if os.path.exists(control_path):
+		probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+		probe.settimeout(1)
+		try:
+			probe.connect(control_path)
+		except OSError:
+			try:
+				os.unlink(control_path)
+			except OSError:
+				pass
+		finally:
+			probe.close()
+
 	listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 	listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 	listener.bind(("127.0.0.1", 0))

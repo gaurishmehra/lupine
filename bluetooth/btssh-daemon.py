@@ -59,7 +59,8 @@ DEFAULT_SSHD = 22
 DEFAULT_ALLOW = "/etc/bluetooth/btssh.allow"
 DEFAULT_PIDFILE = "/run/btssh.pid"
 CHUNK = 64 * 1024
-SEND_MAX = 4096			# see copy(): RFCOMM cannot take a large single write
+SEND_MAX = int(os.environ.get("BTSSH_SEND_MAX", "8192"))	# see copy(): RFCOMM
+					# cannot take a large single write; override to tune
 
 
 def log(msg):

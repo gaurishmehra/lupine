@@ -8,6 +8,7 @@ carry, and Bluetooth is the one radio that is always there.
 laptop $ btssh                 # a shell as user
 laptop $ btssh -u root         # as root
 laptop $ btssh --scp file lupine:/tmp/   # scp, same channel
+laptop $ btssh --tmux          # a tmux session that survives the link dropping
 laptop $ btssh --test          # dial the channel and report
 phone  # lupine-btssh status   # address, channels, allow list, sessions
 ```
@@ -117,6 +118,41 @@ controller/firmware path for this combo chip. What the client does instead is
 make sessions *reusable*, which is what actually shows up in use - the second
 and third shell cost 0.55 s, because they ride the connection that is already
 open rather than paying for a dial and a handshake again.
+
+### Typing while something is streaming
+
+The worry with a link like this is that output queues up and a keystroke ends
+up behind it, so fast typing starts a second behind the screen. Measured, that
+does not happen here:
+
+| Situation | Keystroke round trip |
+|---|---|
+| idle | 47-63 ms |
+| during a 1.2 MB text dump, shared multiplexed channel | 47-64 ms |
+| during the same dump, probe forced onto its own channel | 55-74 ms |
+
+The per-keystroke cost is flat. What a dump costs is *time*, not depth: the
+link stays busy for as long as its bytes take, and compression is what shortens
+that - real terminal output compresses 7.5x (`ls -lR /usr/share` is 27.8 MB
+raw, 3.7 MB compressed), number dumps 2.6x (`seq 1 50000`). Compression is on
+by default and there is no level knob in OpenSSH.
+
+One measurement did read 1.5 s of keystroke latency during a dump. It never
+reproduced - not on the same channel, not on separate channels, not with
+compression off - so it is recorded as an outlier, not as behaviour. It is
+worth knowing that this link will occasionally stall like that on its own,
+which is what the keepalives are for.
+
+Guidance that follows from the numbers:
+
+- **Bound the output.** `dmesg | tail -50` and `foo | less` keep the link busy
+  for a screen instead of a megabyte. This is the difference between a wait you
+  notice and one you do not.
+- **Use `--tmux` for full-screen programs.** tmux sends screen diffs rather
+  than whole redraws, and the session outlives the radio dropping.
+- **Leave compression on** for shells; add `-o Compression=no` only for bulk
+  transfers of already-compressed data, where it is measurably slower (zlib on
+  incompressible bytes: 32 s vs 11 s for 128 kB).
 
 ## Security
 
