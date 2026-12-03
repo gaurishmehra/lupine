@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""btssh - ssh to the lupine box over Bluetooth, with no IP in the path.
+
+The phone runs btssh-daemon on an RFCOMM channel and splices that channel into
+its own sshd. This is the other end:
+
+    btssh                       # interactive shell
+    btssh -u root               # as another user
+    btssh --scp file lupine:/tmp/   # scp, same channel
+    btssh --sftp                # sftp, same channel
+    btssh --test                # just dial the channel and report
+    btssh --pair                # pair with the phone, if it is not already
+
+How the connection is made, and why it is a loopback TCP port rather than a
+ProxyCommand: ssh runs a ProxyCommand through $SHELL, and a shell is free to
+write to stdout before it execs the proxy. fish here does exactly that - it
+emits OSC palette sequences at startup - so those bytes land inside the SSH
+transport and ssh rejects the banner ("banner line contains invalid
+characters"). This script instead listens on 127.0.0.1, bridges every accepted
+connection onto the RFCOMM channel, and tells ssh to connect there with
+`-o HostName=127.0.0.1`. No shell, no bytes that nobody asked for.
+
+Pointing at 127.0.0.1 while keeping the name `lupine` as the destination also
+means the rest of your ssh config applies unchanged: `Host lupine` still
+supplies the identity file and the user, and known_hosts still has the entry,
+because the host key is the phone's own. Nothing has to be learned again.
+
+`--proxy` is kept for shells that do not pollute stdout, and for chaining:
+
+    ssh -o ProxyCommand="btssh --proxy 20:CD:6E:3E:A9:E0 22" some-host
+
+Overrides, highest precedence first: command line, environment (BTSSH_ADDR,
+BTSSH_CHANNEL, BTSSH_USER), then ~/.config/btssh/config with `key=value` lines:
+
+    addr=20:CD:6E:3E:A9:E0
+    channel=22
+    name=lupine
+
+`lupine-btssh status` on the phone prints the address and channel it listens on.
+"""
+
+import argparse
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+CHUNK = 64 * 1024
+SEND_MAX = 4096		# see copy(): RFCOMM cannot take a large single write
+DEFAULT_CHANNEL = 22
+DEFAULT_NAME = "lupine"
+CONFIG = os.path.expanduser("~/.config/btssh/config")
+
+
+def say(msg):
+	sys.stderr.write("btssh: %s\n" % msg)
+	sys.stderr.flush()
+
+
+def read_config(path=CONFIG):
+	cfg = {}
+	try:
+		with open(path, "r", encoding="utf-8") as f:
+			for line in f:
+				line = line.split("#")[0].strip()
+				if not line or "=" not in line:
+					continue
+				k, v = line.split("=", 1)
+				cfg[k.strip()] = v.strip()
+	except FileNotFoundError:
+		pass
+	return cfg
+
+
+def bluetooth_devices(paired_only=False):
+	"""[(address, name)] from bluetoothctl, empty if BlueZ is not answering."""
+	cmd = ["bluetoothctl", "devices"] + (["Paired"] if paired_only else [])
+	try:
+		out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+	except (OSError, subprocess.TimeoutExpired):
+		return []
+	devices = []
+	for line in out.splitlines():
+		# Device 20:CD:6E:3E:A9:E0 lupine
+		parts = line.split(None, 2)
+		if len(parts) >= 2 and parts[0] == "Device":
+			devices.append((parts[1], parts[2] if len(parts) > 2 else ""))
+	return devices
+
+
+def find_address(cfg, name):
+	addr = cfg.get("addr") or os.environ.get("BTSSH_ADDR")
+	if addr:
+		return addr
+	for dev_addr, dev_name in bluetooth_devices():
+		if dev_name.strip().lower() == name.lower():
+			return dev_addr
+	return None
+
+
+def is_paired(addr):
+	try:
+		out = subprocess.run(["bluetoothctl", "info", addr],
+				     capture_output=True, text=True, timeout=10).stdout
+	except (OSError, subprocess.TimeoutExpired):
+		return False
+	return "Paired: yes" in out
+
+
+def dial(addr, channel, retries=3, timeout=12.0):
+	"""Open the RFCOMM channel. The first attempt usually has to page the
+	phone, so a failure is retried rather than treated as fatal."""
+	last = None
+	for attempt in range(1, retries + 1):
+		s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM,
+				  socket.BTPROTO_RFCOMM)
+		s.settimeout(timeout)
+		try:
+			s.connect((addr, channel))
+			s.settimeout(None)
+			return s
+		except OSError as e:
+			last = e
+			s.close()
+			if attempt < retries:
+				time.sleep(1)
+	say("cannot open RFCOMM channel %d on %s: %s" % (channel, addr, last))
+	if not is_paired(addr):
+		say("that device is not paired. Pair it once: btssh --pair")
+	else:
+		say("is btssh-daemon running on the phone? `lupine-btssh status`")
+	raise SystemExit(1)
+
+
+def copy(src, dst, stats, key):
+	"""One direction of a bridge. Each socket is written by exactly one
+	thread, so no locking is needed.
+
+	Writes are sliced: a single large sendall() into an RFCOMM socket stalls
+	the channel for good. The frame queue fills, the call waits on the peer's
+	credit window, and the transfer stops dead - which showed up as scp
+	hanging at exactly 64 KB, one chunk, and ssh's keepalive timing out 45 s
+	later. 4 KB per write moves at the same speed and never wedges."""
+	try:
+		while True:
+			data = src.recv(CHUNK)
+			if not data:
+				break
+			view = memoryview(data)
+			while view:
+				sent = dst.send(view[:SEND_MAX])
+				if sent <= 0:
+					break
+				stats[key] += sent
+				view = view[sent:]
+	except OSError:
+		pass
+	finally:
+		try:
+			dst.shutdown(socket.SHUT_WR)
+		except OSError:
+			pass
+
+
+def splice(a, b):
+	stats = {"up": 0, "down": 0}
+	t1 = threading.Thread(target=copy, args=(a, b, stats, "up"), daemon=True)
+	t2 = threading.Thread(target=copy, args=(b, a, stats, "down"), daemon=True)
+	t1.start()
+	t2.start()
+	t1.join()
+	t2.join(timeout=5)
+	for s in (a, b):
+		try:
+			s.close()
+		except OSError:
+			pass
+
+
+def bridge(local, addr, channel):
+	"""One ssh connection: loopback TCP <-> RFCOMM."""
+	try:
+		bt = dial(addr, channel)
+	except SystemExit:
+		local.close()
+		return
+	splice(local, bt)
+
+
+def serve(listener, addr, channel, child):
+	"""Accept ssh's connections until ssh itself exits."""
+	status = 0
+	while True:
+		done, st = os.waitpid(child, os.WNOHANG)
+		if done == child:
+			status = st
+			break
+		try:
+			conn, _ = listener.accept()
+		except socket.timeout:
+			continue
+		except OSError:
+			break
+		threading.Thread(target=bridge, args=(conn, addr, channel),
+				 daemon=True).start()
+	listener.close()
+	return status
+
+
+def proxy(addr, channel):
+	"""stdin/stdout <-> RFCOMM, for `--proxy` and for use as a ProxyCommand
+	where the calling shell is well behaved."""
+	s = dial(addr, channel)
+
+	def socket_to_stdout():
+		try:
+			while True:
+				data = s.recv(CHUNK)
+				if not data:
+					break
+				out = data
+				while out:
+					try:
+						n = os.write(1, out)
+					except BrokenPipeError:
+						return
+					out = out[n:]
+		except OSError:
+			pass
+
+	reader = threading.Thread(target=socket_to_stdout, daemon=True)
+	reader.start()
+	try:
+		while True:
+			data = os.read(0, CHUNK)
+			if not data:
+				break
+			s.sendall(data)
+	except OSError:
+		pass
+	finally:
+		try:
+			s.shutdown(socket.SHUT_WR)
+		except OSError:
+			pass
+	reader.join(timeout=10)
+	s.close()
+	return 0
+
+
+def split_ssh_args(rest):
+	"""Split what the user passed into ssh's own options and the remote
+	command: ssh wants the destination in between, so the two cannot just be
+	concatenated. Options that take a separate value have to be walked in
+	pairs, otherwise `-o Foo=bar` would put `Foo=bar` in the command."""
+	takes_value = set("BbcDEeFIiJLlmOoPpQRSWw")
+	opts = []
+	i = 0
+	while i < len(rest):
+		arg = rest[i]
+		if arg == "--":
+			i += 1
+			break
+		if not arg.startswith("-") or arg == "-":
+			break
+		opts.append(arg)
+		if len(arg) == 2 and arg[1] in takes_value and i + 1 < len(rest):
+			opts.append(rest[i + 1])
+			i += 1
+		i += 1
+	return opts, rest[i:]
+
+
+def run(cfg, args, tool, port):
+	"""Exec ssh/scp/sftp against the loopback listener."""
+	common = ["-o", "HostName=127.0.0.1",
+		  "-o", "CheckHostIP=no",
+		  # Verify the key under the phone's own name, not under
+		  # 127.0.0.1:ephemeral-port. It is the same sshd and the same key,
+		  # so an existing known_hosts entry is reused and nothing is
+		  # learned again on every run.
+		  "-o", "HostKeyAlias=%s" % args.host,
+		  "-o", "ServerAliveInterval=15",
+		  "-o", "ServerAliveCountMax=3",
+		  # The link is ~20 kB/s and terminal output is mostly text.
+		  "-o", "Compression=yes"]
+	if args.user:
+		common += ["-o", "User=%s" % args.user]
+
+	argv = [tool] + common
+	argv += ["-p" if tool == "ssh" else "-P", str(port)]
+
+	opts, command = split_ssh_args(args.rest)
+	argv += opts
+	if tool == "scp":
+		argv += command
+	else:
+		if tool == "sftp" and command:
+			# sftp takes its remote as the first operand, not a command.
+			argv += command
+		else:
+			argv.append(args.host)
+			argv += command
+	return argv
+
+
+def do_pair(addr, name):
+	if not addr:
+		say("scanning for '%s' (put the phone in pairing mode: "
+		    "`lupine-btssh pair on`)..." % name)
+		subprocess.call(["bluetoothctl", "--timeout", "20", "scan", "on"])
+		addr = find_address({}, name)
+		if not addr:
+			say("not found. Check the phone is discoverable and try again.")
+			return 1
+	say("pairing with %s" % addr)
+	if subprocess.call(["bluetoothctl", "--timeout", "60", "pair", addr]) != 0:
+		return 1
+	subprocess.call(["bluetoothctl", "trust", addr])
+	say("paired and trusted. Record the address so this does not have to "
+	    "search again: addr=%s" % addr)
+	return 0
+
+
+def do_test(addr, channel):
+	started = time.time()
+	s = dial(addr, channel, retries=1)
+	elapsed = time.time() - started
+	s.close()
+	say("channel %d on %s answered in %.2f s" % (channel, addr, elapsed))
+	return 0
+
+
+def main():
+	ap = argparse.ArgumentParser(description="ssh to lupine over Bluetooth")
+	ap.add_argument("-a", "--addr", help="phone's Bluetooth address")
+	ap.add_argument("-c", "--channel", type=int, help="RFCOMM channel")
+	ap.add_argument("-u", "--user", help="remote user for ssh")
+	ap.add_argument("-H", "--host", help="ssh destination name (default %s)"
+			% DEFAULT_NAME)
+	ap.add_argument("-n", "--name", help="Bluetooth name to find the phone by")
+	ap.add_argument("--proxy", nargs=2, metavar=("ADDR", "CHANNEL"),
+			help=argparse.SUPPRESS)
+	ap.add_argument("--pair", action="store_true", help="pair with the phone")
+	ap.add_argument("--test", action="store_true",
+			help="dial the channel and report, no ssh")
+	ap.add_argument("--scp", action="store_true", help="run scp instead of ssh")
+	ap.add_argument("--sftp", action="store_true", help="run sftp instead of ssh")
+	args, rest = ap.parse_known_args()
+	args.rest = rest
+
+	if args.proxy:
+		return proxy(args.proxy[0], int(args.proxy[1]))
+
+	cfg = read_config()
+	args.channel = args.channel or int(cfg.get("channel") or
+					   os.environ.get("BTSSH_CHANNEL") or
+					   DEFAULT_CHANNEL)
+	args.name = args.name or cfg.get("name") or DEFAULT_NAME
+	args.host = args.host or cfg.get("host") or args.name
+	args.user = args.user or cfg.get("user") or os.environ.get("BTSSH_USER")
+
+	addr = args.addr or find_address(cfg, args.name)
+
+	if args.pair:
+		return do_pair(addr, args.name)
+	if args.test:
+		if not addr:
+			say("no address known for '%s'" % args.name)
+			return 1
+		return do_test(addr, args.channel)
+	if not addr:
+		say("no Bluetooth address for '%s'. Set one: btssh -a <bdaddr>, "
+		    "BTSSH_ADDR, or addr= in %s" % (args.name, CONFIG))
+		return 1
+
+	# Bind before fork so the port is ours and ssh can be told about it.
+	listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+	listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+	listener.bind(("127.0.0.1", 0))
+	listener.listen(16)
+	listener.settimeout(0.5)
+	port = listener.getsockname()[1]
+
+	tool = "ssh"
+	if args.scp:
+		tool = "scp"
+	elif args.sftp:
+		tool = "sftp"
+	argv = run(cfg, args, tool, port)
+
+	child = os.fork()
+	if child == 0:
+		listener.close()
+		try:
+			os.execvp(tool, argv)
+		except OSError as e:
+			say("cannot run %s: %s" % (tool, e))
+			os._exit(1)
+
+	status = serve(listener, addr, args.channel, child)
+	return os.waitstatus_to_exitcode(status)
+
+
+if __name__ == "__main__":
+	sys.exit(main())

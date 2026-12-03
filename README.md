@@ -116,6 +116,26 @@ The firmware misreports itself in three ways, and each one had to be corrected
 in that daemon before the kernel would bring the controller up. Details and
 the testing notes: [`docs/bluetooth.md`](docs/bluetooth.md).
 
+## SSH over Bluetooth
+
+The box can be reached with a real ssh session over Bluetooth, with no IP in
+the path: a daemon on the phone takes one RFCOMM channel and splices it into
+the box's own `sshd`, and `btssh` on the laptop hands that channel to `ssh`.
+Because sshd is the real sshd, pty, resizes, `scp`, `sftp` and port forwards all
+work; there is no BNEP, no DHCP, no firewall rule and no BlueZ profile.
+
+```
+btssh                 # shell;  btssh --scp file lupine:/tmp/  # copy
+```
+
+It starts at boot with Bluetooth (`battd` runs `lupine-btssh start`). The link
+only completes for a paired device, an optional address allow list narrows it
+further, and sshd is key-only - password authentication is off machine-wide,
+see [`bluetooth/sshd-lupine.conf`](bluetooth/sshd-lupine.conf). It runs at 4-24
+kB/s, which is fine for a shell and not for big files. Write-up, measured
+numbers and the two traps that cost the most time:
+[`docs/bluetooth-ssh.md`](docs/bluetooth-ssh.md).
+
 ## The bug that ate the night
 
 The kernel printed all 1948 initcalls and then stopped. Every dump ended the

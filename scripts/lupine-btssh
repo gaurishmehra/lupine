@@ -1,0 +1,151 @@
+#!/bin/sh
+# lupine-btssh: ssh over Bluetooth on lupine, with no IP in the path.
+#
+# Runs btssh-daemon, which listens on one RFCOMM channel and pipes it into the
+# box's own sshd on 127.0.0.1:22. The laptop side is the `btssh` client, which
+# hands the same channel to ssh as a ProxyCommand, so what you get is a normal
+# ssh session: pty, resize, scp, sftp, forwards.
+#
+# It needs Bluetooth itself to be up first (hci0 from stpbt-bridge), which
+# lupine-bluetooth starts, and which battd starts at boot. This script only
+# adds the channel on top, so it can be stopped and started without touching
+# the controller.
+#
+# usage: lupine-btssh start|stop|restart|status|pair [on|off]
+
+DAEMON=/usr/local/bin/btssh-daemon
+CHANNEL=22
+LOG=/var/log/btssh.log
+PIDFILE=/run/btssh.pid
+ALLOW_FILE=/etc/bluetooth/btssh.allow
+PAIR_SECONDS=120
+ALIAS=lupine
+
+bt_up() {
+	[ -e /sys/class/bluetooth/hci0 ]
+}
+
+running() {
+	[ -s "$PIDFILE" ] || return 1
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+	if ! bt_up; then
+		echo "hci0 is not there yet: run 'lupine-bluetooth start' first"
+		return 1
+	fi
+	if running; then
+		echo "btssh already up on channel $CHANNEL"
+		return 0
+	fi
+	if [ ! -x "$DAEMON" ]; then
+		echo "$DAEMON missing"
+		return 1
+	fi
+
+	# sshd listens on 0.0.0.0, but minboot leaves loopback down, so 127.0.0.1
+	# is unreachable until it is up. Every session over Bluetooth goes through
+	# it, which is how this was found: the daemon logged "no sshd on
+	# 127.0.0.1:22 (timed out)" while sshd was listening happily.
+	if ! ip link show lo 2>/dev/null | head -1 | grep -q "LOOPBACK,UP"; then
+		ip link set lo up
+	fi
+
+	# The adapter ships with the default name, which makes it impossible to
+	# tell apart in a scan. It is only cosmetic, so ignore a failure.
+	bluetoothctl system-alias "$ALIAS" >/dev/null 2>&1
+
+	rm -f "$PIDFILE"
+	"$DAEMON" -c "$CHANNEL" -P "$PIDFILE" </dev/null >>"$LOG" 2>&1
+	i=0
+	until running || [ $i -ge 5 ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	if ! running; then
+		echo "btssh-daemon did not stay up. Last lines:"
+		tail -n 3 "$LOG"
+		return 1
+	fi
+	echo "ssh over bluetooth up: channel $CHANNEL, as $(bdaddr)"
+	return 0
+}
+
+bdaddr() {
+	hciconfig hci0 2>/dev/null | sed -n 's/.*BD Address: *//p' | awk '{print $1}'
+}
+
+stop() {
+	if ! running; then
+		echo "btssh not running"
+		rm -f "$PIDFILE"
+		return 0
+	fi
+	pid=$(cat "$PIDFILE")
+	kill "$pid" 2>/dev/null
+	i=0
+	while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	kill -9 "$pid" 2>/dev/null
+	rm -f "$PIDFILE"
+	echo "btssh down"
+}
+
+pair() {
+	case "$1" in
+	on)
+		# Off by default: an open pairing window is the only way in for a
+		# device that is not already bonded, so it opens on request and
+		# closes itself.
+		bluetoothctl pairable on >/dev/null
+		bluetoothctl discoverable on >/dev/null
+		echo "pairing open for ${PAIR_SECONDS}s; on the client: btssh --pair"
+		setsid sh -c "sleep $PAIR_SECONDS; bluetoothctl pairable off >/dev/null; \
+			bluetoothctl discoverable off >/dev/null" </dev/null >/dev/null 2>&1 &
+		;;
+	off)
+		bluetoothctl pairable off >/dev/null
+		bluetoothctl discoverable off >/dev/null
+		echo "pairing closed"
+		;;
+	*)
+		echo "usage: lupine-btssh pair on|off"
+		return 2
+		;;
+	esac
+}
+
+status() {
+	if bt_up; then
+		echo "hci0:      $(bdaddr)"
+	else
+		echo "hci0:      absent"
+	fi
+	if running; then
+		echo "btssh:     running, channel $CHANNEL -> 127.0.0.1:22"
+	else
+		echo "btssh:     stopped"
+	fi
+	if [ -n "$(grep -v '^ *#' "$ALLOW_FILE" 2>/dev/null)" ]; then
+		n=$(grep -v '^ *#' "$ALLOW_FILE" | grep -c .)
+		echo "allow:     $n address(es)"
+	else
+		echo "allow:     any paired device"
+	fi
+	echo "paired:    $(bluetoothctl devices Paired 2>/dev/null | wc -l) device(s)"
+	sessions=$(grep -c "connect from" "$LOG" 2>/dev/null)
+	echo "sessions:  ${sessions:-0} since the log began"
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; sleep 1; start ;;
+	status) status ;;
+	pair) shift; pair "$@" ;;
+	*) echo "usage: lupine-btssh start|stop|restart|status|pair on|off"; exit 2 ;;
+esac

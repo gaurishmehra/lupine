@@ -140,6 +140,13 @@ if [ -x /usr/local/bin/lupine-bluetooth ]; then
 	/usr/local/bin/lupine-bluetooth start >/var/log/bluetooth-start.log 2>&1
 fi
 
+# ssh over Bluetooth: one RFCOMM channel in front of the sshd that minboot
+# already started, so it needs hci0 to exist first. Costs nothing when nothing
+# connects, and it is the only way in when there is neither a cable nor WiFi.
+if [ -x /usr/local/bin/lupine-btssh ]; then
+	/usr/local/bin/lupine-btssh start >/var/log/btssh-start.log 2>&1
+fi
+
 while :; do
 	sleep "$INTERVAL"
 	step
